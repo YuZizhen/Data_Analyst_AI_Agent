@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from hashlib import sha256
 from math import fsum, isclose, isfinite
-from statistics import StatisticsError, correlation, mean, median
+from statistics import StatisticsError, correlation, mean, median, stdev
 
 import pandas as pd
 from langchain.messages import AIMessage, HumanMessage, ToolMessage
@@ -13,7 +13,7 @@ from langchain_core.tools import ToolException
 
 from src.tools.dataset import finite_numbers
 from src.tools.formulas import formula_values
-from src.tools.preprocessing import PREPARATION_FUNCTIONS, drop_missing_frame, filter_frame
+from src.tools.preprocessing import PREPARATION_FUNCTIONS, drop_missing_frame, filter_frame, missing_mask
 
 NUMERIC_TOOLS = {
     "average_by_group", "group_report", "trend_report", "distribution_report",
@@ -133,7 +133,7 @@ def check_groups(frame: pd.DataFrame, args: dict, evidence: dict) -> tuple[bool,
     calculate = {"mean": mean, "median": median, "sum": fsum, "count": len}[aggregation]
     expected = sorted(
         (("(Missing)" if name is None else str(name), calculate(items), len(items)) for name, items in groups.items()),
-        key=lambda item: item[1], reverse=True,
+        key=lambda item: item[1], reverse=not args.get("ascending", False),
     )
     ranking = expected[:args.get("top_n", 10)]
     reported = evidence["groups"]
@@ -145,6 +145,13 @@ def check_groups(frame: pd.DataFrame, args: dict, evidence: dict) -> tuple[bool,
         and evidence["rows_used"] == sum(map(len, groups.values())) and len(reported) == len(ranking)
         and all(isclose(row["value"], value, rel_tol=1e-9, abs_tol=1e-9) for row, (_, value, _) in zip(reported, ranking))
     )
+    if matches and expected:
+        for name, choose in (("highest", max), ("lowest", min)):
+            value = choose(item[1] for item in expected)
+            names = sorted(label for label, number, _ in expected if isclose(number, value, rel_tol=1e-9, abs_tol=1e-9))
+            stated = evidence["extremes"][name]
+            matches = (matches and isclose(stated["value"], value, rel_tol=1e-9, abs_tol=1e-9)
+                       and bool(stated["groups"]) and set(stated["groups"]) <= set(names))
     if matches:
         # Match a reported row at most once, including when the display label is ambiguous.
         remaining = expected.copy()
@@ -185,6 +192,14 @@ def check_distribution(frame: pd.DataFrame, args: dict, evidence: dict) -> tuple
     return matches, f"独立核对了 {len(values):,} 个值，中位数 {expected['median']:,.6g}，范围 {expected['min']:,.6g} 至 {expected['max']:,.6g}。"
 
 
+def unparsed_values(frame, args) -> int:
+    """Count nonblank entries that a numeric calculation silently leaves out."""
+    name = args.get("value_column")
+    if args.get("expression") is not None or name not in frame:
+        return 0
+    return int((~missing_mask(frame[name]) & finite_numbers(frame[name]).isna()).sum())
+
+
 def check_row_count(frame, args, evidence):
     rows = len(frame.index)
     return evidence["rows"] == rows, f"重新计数得到 {rows:,} 行，包含有缺失值的记录。"
@@ -194,7 +209,7 @@ def check_column_statistic(frame, args, evidence):
     series = finite_numbers(frame[args["value_column"]]).dropna()
     values = series.tolist()
     operation = args["statistic"]
-    calculate = {"sum": sum if series.dtype.kind in "iu" else fsum, "mean": mean, "median": median, "min": min, "max": max}
+    calculate = {"sum": sum if series.dtype.kind in "iu" else fsum, "mean": mean, "median": median, "min": min, "max": max, "std": stdev}
     expected = calculate[operation](values) if values else None
     actual = evidence["value"]
     if isinstance(expected, int) or expected is None:
@@ -218,7 +233,43 @@ def check_ranked_rows(frame, args, evidence):
     return matches, f"对 {len(values):,} 行有效排序值重新排序，核对前 {len(ids):,} 行和所显示的字段。"
 
 
+def check_preview(frame, args, evidence):
+    expected = pd.DataFrame(**frame.head(args["limit"]).to_dict(orient="split", index=False))
+    matches = evidence["total_rows"] == len(frame) and pd.DataFrame(**evidence["table"]).equals(expected)
+    return matches, f"已核对预览的 {len(expected):,} 行、字段顺序及范围内的总行数。"
+
+
+def check_overview(frame, args, evidence):
+    matches = (evidence["rows"], evidence["columns"]) == frame.shape
+    return matches, f"当前范围有 {len(frame):,} 行和 {len(frame.columns):,} 列。"
+
+
+def check_deliverables(current, calls, normalize_parameters, rejected, request):
+    available = [
+        message for message in current if isinstance(message, ToolMessage) and message.status == "success"
+        and message.tool_call_id in calls and message.tool_call_id not in rejected and message.artifact
+    ]
+    checks = []
+    for name, args in request.get("required_operations", []):
+        expected = normalize_parameters(name, args)
+        index = next((index for index, message in enumerate(available)
+                      if (message.name == name and normalize_parameters(name, calls[message.tool_call_id]["args"]) == expected)
+                      or (name == "count_rows" and message.name == "dataset_overview" and "overview" in message.artifact)), None)
+        detail = json.dumps(expected, ensure_ascii=False)
+        if index is None:
+            checks.append({**check("任务完成情况", "limited", f"尚无成功结果 · {detail}", tool=name),
+                           "missing_deliverable": True})
+        else:
+            if available[index].name == name:
+                available.pop(index)
+            checks.append(check("任务完成情况", "passed", f"已执行并返回结果 · {detail}", tool=name))
+    for phrase in dict.fromkeys(request.get("unplanned_requests", [])):
+        checks.append(check("任务完成情况", "limited", f"尚无可核对结果 · {phrase}"))
+    return checks
+
+
 RECOMPUTE = {
+    "overview": check_overview,
     "group_summary": check_groups, "pairwise_correlation": check_pair, "distribution_summary": check_distribution,
     "row_count": check_row_count, "ranked_rows": check_ranked_rows,
     "column_statistic": check_column_statistic,
@@ -230,8 +281,13 @@ def validate_results(source: pd.DataFrame, messages, normalize_parameters, rejec
     user = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], HumanMessage)), -1)
     current = messages[user + 1:]
     calls = {call["id"]: call for item in current if isinstance(item, AIMessage) for call in item.tool_calls}
+    inspection = {name for name, _ in request_scope.get("required_operations", [])} - NUMERIC_TOOLS
+    if any(name == "count_rows" for name, _ in request_scope.get("required_operations", [])):
+        inspection.add("dataset_overview")
+    if any(isinstance(msg, ToolMessage) and msg.name == "aggregate_column" and msg.status == "success" for msg in current):
+        inspection.add("dataset_preview")
     tools = [
-        msg for msg in current if isinstance(msg, ToolMessage) and msg.name in NUMERIC_TOOLS
+        msg for msg in current if isinstance(msg, ToolMessage) and msg.name in NUMERIC_TOOLS | inspection
         and msg.status == "success" and msg.tool_call_id in calls and msg.tool_call_id not in rejected
     ]
     active_ids = {msg.tool_call_id for msg in tools}
@@ -241,7 +297,7 @@ def validate_results(source: pd.DataFrame, messages, normalize_parameters, rejec
         msg.name for msg in messages[max(recovery_start, user + 1):]
         if isinstance(msg, ToolMessage) and msg.tool_call_id in active_ids
     }
-    if not tools and not needs_replacement:
+    if not tools and not needs_replacement and not (request_scope.get("required_operations") or request_scope.get("unplanned_requests")):
         return [], set()
 
     checks, invalid = [], set()
@@ -261,7 +317,7 @@ def validate_results(source: pd.DataFrame, messages, normalize_parameters, rejec
             "rank_rows": ("sort_column", "columns", "ascending", "limit"),
             "count_rows": (),
         }
-        if action in keys:
+        if action in keys and tool.name in NUMERIC_TOOLS:
             request = normalize_parameters(calls[tool.tool_call_id]["name"], calls[tool.tool_call_id]["args"])
             expected = {key: requested[key] for key in keys[action]}
             if action == "rank_rows" and expected["limit"] is None:
@@ -305,6 +361,15 @@ def validate_results(source: pd.DataFrame, messages, normalize_parameters, rejec
         evidence_to_check.append((tool, evidence, frame))
     emit("numbers")
     for tool, evidence, frame in evidence_to_check:
+        if tool.name == "dataset_preview":
+            try:
+                matches, detail = check_preview(frame, normalize_parameters(tool.name, calls[tool.tool_call_id]["args"]), evidence)
+            except (KeyError, TypeError, ValueError):
+                matches, detail = False, "预览结果缺少可核对的行或字段。"
+            checks.append(check("预览内容", "passed" if matches else "failed", detail, tool=tool.name))
+            if not matches:
+                invalid.add(tool.tool_call_id)
+            continue
         for key, recompute in RECOMPUTE.items():
             if key in evidence:
                 try:
@@ -315,10 +380,13 @@ def validate_results(source: pd.DataFrame, messages, normalize_parameters, rejec
                 checks.append(check("独立复算", "passed" if matches else "failed", detail, tool=tool.name))
                 if not matches:
                     invalid.add(tool.tool_call_id)
+                if skipped := unparsed_values(frame, normalize_parameters(call["name"], call["args"])):
+                    checks.append(check("数值解析", "limited", f"有 {skipped:,} 个非空值无法识别为数字，未计入结果。", tool=tool.name))
                 break
         else:
             checks.append(check("独立复算", "limited", "这类计算目前已核对数据范围，独立复算尚未覆盖。", tool=tool.name))
 
+    checks.extend(check_deliverables(current, calls, normalize_parameters, rejected | invalid, request_scope))
     emit("conclusion")
     draft = current[-1].text if current and isinstance(current[-1], AIMessage) else ""
     clauses = re.split(r"[。！？\n；;]|但(?:是)?|不过|\b(?:but|however)\b", draft, flags=re.I)

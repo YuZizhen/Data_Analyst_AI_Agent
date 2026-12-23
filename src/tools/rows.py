@@ -9,10 +9,11 @@ from langchain_core.tools import ToolException
 
 from .dataset import AnalysisContext, column, finite_numbers, working_frame
 
-Statistic = Literal["sum", "mean", "median", "min", "max"]
+Statistic = Literal["sum", "mean", "median", "min", "max", "std"]
 STATISTIC_LABELS = {
     "sum": ("总和", "sum"), "mean": ("平均值", "mean"), "median": ("中位数", "median"),
     "min": ("最小值", "minimum"), "max": ("最大值", "maximum"),
+    "std": ("样本标准差", "sample standard deviation"),
 }
 
 
@@ -42,15 +43,17 @@ def aggregate_column(
 ) -> tuple[str, dict]:
     """Compute one overall statistic for one numeric column over all rows in the current scope.
 
-    Use this for an overall total, average, median, minimum, or maximum without grouping.
+    Use this for an overall total, average, median, minimum, maximum, or sample standard deviation without grouping.
 
     Args:
         value_column: Exact field containing the numeric values.
-        statistic: The requested statistic, one of sum, mean, median, min, max.
+        statistic: The requested statistic, one of sum, mean, median, min, max, std (sample standard deviation).
     """
     frame = working_frame(runtime.context, runtime.state)
     values = finite_numbers(column(frame, value_column)).dropna()
     value = None
+    if statistic == "std" and len(values) < 2:
+        raise ToolException("A sample standard deviation needs at least two numeric values.")
     if not values.empty:
         if statistic == "sum" and values.dtype.kind in "iu":
             value = sum(map(int, values))

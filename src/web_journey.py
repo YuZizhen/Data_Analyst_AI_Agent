@@ -150,6 +150,9 @@ def describe_journey(steps: list[dict]) -> list[dict]:
         if step.get("deferred"):
             status = "已延后"
             notes = ["先完成同一轮的数据预处理，再调用这一步。"]
+        elif step.get("repeated"):
+            status = "已跳过"
+            notes = ["本轮已经用相同参数查看过，数据没有变化。"]
         elif step["status"] == "error":
             status = "工具出错"
             notes = ["这一步遇到错误，具体原因可在原始工具数据里查看。"]

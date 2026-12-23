@@ -66,6 +66,80 @@ def test_overall_statistics_execute_on_the_requested_scope(tmp_path, question, o
     assert not model.prompts
 
 
+def test_compound_question_executes_and_checks_each_deliverable(tmp_path):
+    csv = tmp_path / "parts.csv"
+    csv.write_text("warehouse,weight_kg\nEast,8\nEast,12\nCentral,25\nWest,400\n", encoding="utf-8")
+    model = ScriptedModel([])
+    graph = build_agent(model, csv_path=csv, output_dir=tmp_path)
+    result = graph.invoke({"messages": [HumanMessage(content=(
+        "Only warehouse = East or Central. What is the average weight kg? "
+        "Show a preview of the data and calculate the maximum weight kg."
+    ))]})
+    select, mean, preview, maximum = tool_trace(result["messages"])
+    assert select["parameters"] == {"column_name": "warehouse", "operator": "in", "value": ["East", "Central"]}
+    assert mean["evidence"]["column_statistic"]["value"] == 15
+    assert preview["evidence"]["preview"] == {"rows": 3, "total_rows": 3}
+    assert maximum["evidence"]["column_statistic"]["value"] == 25
+    assert all(fragment in result["messages"][-1].text for fragment in ("**15**", "preview", "**25**"))
+    attempt, = result["validation"]
+    assert attempt["status"] == "passed"
+    assert [item["tool"] for item in attempt["checks"] if item["label"] == "任务完成情况"] == [
+        "aggregate_column", "dataset_preview", "aggregate_column",
+    ]
+    assert not model.prompts
+
+
+@pytest.mark.parametrize("limit", [2, 99])
+def test_model_plan_keeps_independent_deliverables_and_reports_a_failed_one(tmp_path, limit):
+    csv = tmp_path / "inventory.csv"
+    csv.write_text("batch_id,weight_kg\nA,8\nB,12\nC,25\n", encoding="utf-8")
+    model = ScriptedModel([])
+
+    class Interpreter:
+        def invoke(self, prompt):
+            payload = json.loads(prompt.split("\n", 1)[1])
+            assert {"dataset_preview", "aggregate_column"} <= set(payload["tools"])
+            return ScopeLabels(clauses=[], operations=[
+                {"phrase": "Let me peek at the inventory", "tool": "dataset_preview",
+                 "arguments_json": json.dumps({"limit": limit})},
+                {"phrase": "give me a sense of its middle weight", "tool": "aggregate_column",
+                 "arguments_json": '{"value_column":"weight kg","statistic":"median"}'},
+            ])
+
+    model.with_structured_output = lambda schema: Interpreter()
+    result = build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({"messages": [
+        HumanMessage(content="Let me peek at the inventory, and give me a sense of its middle weight."),
+    ]})
+    preview, statistic = tool_trace(result["messages"])
+    assert (preview["status"], statistic["status"]) == ("success" if limit == 2 else "error", "success")
+    attempt, = result["validation"]
+    assert attempt["status"] == ("passed" if limit == 2 else "limited")
+    assert "**12**" in result["messages"][-1].text
+    if limit == 99:
+        assert "did not complete: dataset_preview" in result["messages"][-1].text
+    assert not model.prompts
+
+
+def test_validation_asks_the_analyst_to_complete_an_omitted_deliverable(tmp_path):
+    csv = tmp_path / "inventory.csv"
+    csv.write_text("sku,weight_kg\nA,8\nB,12\n", encoding="utf-8")
+    model = ScriptedModel([
+        call_tool("dataset_preview", "preview"),
+        AIMessage(content="Here are the inventory records."),
+        call_tool("aggregate_column", "mean", value_column="weight_kg", statistic="mean"),
+        AIMessage(content="The average weight is 10 kg."),
+    ])
+    result = build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({"messages": [HumanMessage(
+        content="What is the average weight kg? Let me take a peek at the inventory too."
+    )]})
+    first, final = result["validation"]
+    assert first["status"] == "limited" and first["retrying"]
+    assert any(item.get("missing_deliverable") and item["tool"] == "aggregate_column" for item in first["checks"])
+    assert final["status"] == "passed"
+    assert [step["tool"] for step in tool_trace(result["messages"])] == ["dataset_preview", "aggregate_column"]
+    assert "mean of weight_kg is **10**" in result["messages"][-1].text
+
+
 def test_missing_cleanup_and_numeric_scope_follow_the_table_schema(tmp_path):
     csv = tmp_path / "inventory.csv"
     csv.write_text("item_id,batch_number,net-weight,comment\n1,2,15,\n2,2,,\n3,2,21,\n4,1,90,ok\n", encoding="utf-8")
@@ -858,6 +932,15 @@ def test_scope_parser_preserves_quoted_delimiters_and_marks_alternatives():
     assert not alternative["conditions"] and alternative["unresolved"]
 
 
+def test_field_matching_preserves_exact_headers_when_aliases_collide():
+    table = pd.DataFrame({"Lot Number": ["A"], "Lot-Number": ["B"], "Wait Seconds": [10]})
+    exact = parse_request_scope("Only Lot-Number = B. What is the average wait_seconds?", table)
+    assert exact["conditions"][0]["column_name"] == "Lot-Number"
+    assert exact["direct_measure"] and exact["row_task"]["value_column"] == "Wait Seconds"
+    ambiguous = parse_request_scope("Only lot_number = B. What is the average wait_seconds?", table)
+    assert ambiguous["unresolved"] and not ambiguous["direct_measure"]
+
+
 def test_scope_rejects_a_subgroup_even_if_every_retained_row_matches(tmp_path):
     model = ScriptedModel([
         call_tool("filter_rows", "town", column_name="town", operator="equals", value="BISHAN"),
@@ -968,3 +1051,135 @@ def test_tool_loop_finishes_at_the_budget(tmp_path):
     assert "budget is exhausted" in model.prompts[-1]
     assert result["messages"][-1].content == "The CSV contains six rows."
     assert not list(tmp_path.iterdir())
+
+
+REGIONS_CSV = "地区,产品,销售额\n华东,手机,100\n华南,电脑,250\n华东,电脑,300\n华北,手机,400\n华南,手机,150\n西南,电脑,120\n"
+
+
+@pytest.mark.parametrize(("question", "expected", "rows_used"), [
+    ("除了华东以外的销售额总和", 920, 4),
+    ("除了华东，其他地区的销售额总和是多少", 920, 4),
+    ("除华东外的销售额总和", 920, 4),
+    ("除了华东、华南以外的销售额总和", 520, 2),
+    ("排除华东或华南的销售额总和", 520, 2),
+    ("只看华东或者华南的销售额总和", 800, 4),
+    ("只看华东、华南的销售额总和", 800, 4),
+    ("只看华东和华南，销售额总和是多少", 800, 4),
+])
+def test_exclusions_and_label_lists_select_the_requested_rows(tmp_path, question, expected, rows_used):
+    csv = tmp_path / "regions.csv"
+    csv.write_text(REGIONS_CSV, encoding="utf-8")
+    model = ScriptedModel([])
+    result = build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({"messages": [HumanMessage(content=question)]})
+    statistic = tool_trace(result["messages"])[-1]["evidence"]["column_statistic"]
+    assert (statistic["value"], statistic["working_rows"]) == (expected, rows_used)
+    assert result["validation"][-1]["status"] == "passed" and not model.prompts
+
+
+@pytest.mark.parametrize("question", ["除了华东以外，还想看华南的销售额总和", "删除华东以外的记录", "除了海外的销售额总和"])
+def test_other_uses_of_the_exception_words_are_not_exclusions(question):
+    frame = pd.DataFrame({"地区": ["华东", "华南", "海外"], "销售额": [1, 2, 3]})
+    assert not any(item["operator"] == "not_equals" for item in parse_request_scope(question, frame)["conditions"])
+
+
+def test_model_cannot_turn_an_exclusion_into_its_opposite():
+    frame = pd.DataFrame({"region": ["East", "South"], "sales": [1, 2]})
+    question = "What do we sell in regions except East?"
+    scope = parse_request_scope(question, frame)
+    resolved = resolve_observed_labels(question, scope, frame, lambda prompt: ScopeLabels(clauses=[{"phrase": "East", "choices": [0]}]))
+    assert [(item["operator"], item["value"]) for item in resolved["conditions"]] == [("not_equals", "East")]
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_lowest_group_is_reported_even_when_it_is_not_in_the_displayed_groups(tmp_path, ascending):
+    csv = tmp_path / "groups.csv"
+    csv.write_text("team,score\n" + "".join(f"t{number:02},{number}\n" for number in range(1, 31)), encoding="utf-8")
+    model = ScriptedModel([
+        call_tool("average_by_group", "grouped", group_column="team", value_column="score", ascending=ascending),
+        AIMessage(content="t21 最低。"),
+    ])
+    result = build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({"messages": [
+        HumanMessage(content="哪个 team 的平均 score 最低？"),
+    ]})
+    answer = result["messages"][-1].text
+    assert answer.index("最低值为 **1**（t01）") < answer.index("最高值为 **30**（t30）") and "t21" not in answer
+    first = tool_trace(result["messages"])[0]["evidence"]["group_summary"]["groups"][0]["group"]
+    assert first == ("t01" if ascending else "t30") and result["validation"][-1]["status"] == "passed"
+
+
+def test_thousands_separators_are_numbers_and_unreadable_values_are_disclosed(tmp_path):
+    csv = tmp_path / "amounts.csv"
+    csv.write_text('amount,mixed,point\n"1,200","1,200","1,2"\n300,300,"3,4"\n"2,500",about 5,"5,6"\n', encoding="utf-8")
+    graph = build_agent(ScriptedModel([]), csv_path=csv, output_dir=tmp_path)
+    result = graph.invoke({"messages": [HumanMessage(content="What is the sum of amount?")]})
+    assert "**4,000**" in result["messages"][-1].text and result["validation"][-1]["status"] == "passed"
+    model = ScriptedModel([call_tool("aggregate_column", "sum", value_column="mixed", statistic="sum"), AIMessage(content="Done.")])
+    result = build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({"messages": [HumanMessage(content="Add up mixed")]})
+    assert tool_trace(result["messages"])[0]["evidence"]["column_statistic"]["value"] == 1500
+    attempt = result["validation"][-1]
+    assert attempt["status"] == "limited" and any(item["label"] == "数值解析" for item in attempt["checks"])
+    assert not rows.finite_numbers(pd.read_csv(csv)["point"]).notna().any()
+
+
+def test_standard_deviation_and_every_trend_period_come_from_tools(tmp_path):
+    csv = tmp_path / "monthly.csv"
+    csv.write_text("day,sales\n2024-01-05,100\n2024-02-03,300\n2024-03-02,250\n2024-04-01,120\n", encoding="utf-8")
+    result = build_agent(ScriptedModel([]), csv_path=csv, output_dir=tmp_path).invoke({"messages": [
+        HumanMessage(content="sales 标准差是多少"),
+    ]})
+    statistic = tool_trace(result["messages"])[0]["evidence"]["column_statistic"]
+    assert statistic["value"] == pytest.approx(97.7667, abs=1e-3) and result["validation"][-1]["status"] == "passed"
+    model = ScriptedModel([
+        call_tool("trend_report", "trend", date_column="day", value_column="sales", aggregation="sum"), AIMessage(content="Done."),
+    ])
+    result = build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({"messages": [HumanMessage(content="Show the sales trend")]})
+    assert "- 2024-03: 250" in tool_trace(result["messages"])[0]["result"]
+
+
+def test_repeated_preview_is_redirected_to_a_calculation(tmp_path):
+    model = ScriptedModel([
+        call_tool("dataset_preview", "first"), call_tool("dataset_preview", "second"),
+        call_tool("average_by_group", "grouped", group_column="town", value_column="resale_price"), AIMessage(content="Done."),
+    ])
+    result = build_agent(model, output_dir=tmp_path).invoke({"messages": [HumanMessage(content="Which town does better?")]})
+    steps = tool_trace(result["messages"])
+    assert [step["status"] for step in steps] == ["success", "error", "success"] and steps[1]["repeated"]
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("不算手机的话销售额总和是多少", 670), ("去掉手机，销售额总和是多少", 670), ("只看华东，不要手机，销售额总和是多少", 300),
+])
+def test_informal_exclusions_leave_out_the_label(tmp_path, question, expected):
+    csv = tmp_path / "regions.csv"
+    csv.write_text(REGIONS_CSV, encoding="utf-8")
+    model = ScriptedModel([])
+    result = build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({"messages": [HumanMessage(content=question)]})
+    assert tool_trace(result["messages"])[-1]["evidence"]["column_statistic"]["value"] == expected
+    assert result["validation"][-1]["status"] == "passed" and not model.prompts
+
+
+@pytest.mark.parametrize(("question", "phrase", "kept"), [
+    ("哪个地区的平均销售额最低？", "哪个地区的平均销售额最低？", False), ("哪个地区的平均销售额最低？", "地区", False),
+    ("哪个地区卖得最差", "哪个地区卖得最差", False),
+    ("North China 的平均销售额", "North China", True), ("华北的平均销售额", "华北", True),
+])
+def test_model_labels_need_wording_that_restricts_rows(question, phrase, kept):
+    frame = pd.DataFrame({"地区": ["华北", "西南"], "销售额": [1, 2]})
+    resolved = resolve_observed_labels(question, parse_request_scope(question, frame), frame,
+                                       lambda prompt: ScopeLabels(clauses=[{"phrase": phrase, "choices": [0]}]))
+    assert bool(resolved["conditions"]) == kept and not resolved["unresolved"]
+
+
+@pytest.mark.parametrize("question", ["手机和电脑哪个卖得更好", "对比手机、电脑的销售额"])
+def test_comparison_keeps_every_named_label(tmp_path, question):
+    csv = tmp_path / "regions.csv"
+    csv.write_text(REGIONS_CSV + "西南,平板,999\n", encoding="utf-8")
+    model = ScriptedModel([
+        call_tool("filter_rows", "narrow", column_name="产品", operator="equals", value="手机"),
+        call_tool("filter_rows", "both", column_name="产品", operator="in", value=["手机", "电脑"]),
+        call_tool("average_by_group", "grouped", group_column="产品", value_column="销售额", aggregation="sum"),
+        AIMessage(content="Done."),
+    ])
+    result = build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({"messages": [HumanMessage(content=question)]})
+    assert [step["status"] for step in tool_trace(result["messages"])] == ["error", "success", "success"]
+    assert "最高值为 **670**（电脑）" in result["messages"][-1].text and result["validation"][-1]["status"] == "passed"

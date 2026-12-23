@@ -255,9 +255,11 @@ def analyze(
             save_requested = save_requested or history[-1].response_metadata.get("save_requested", False)
         if save_requested and not result.get("pending_scope_choice"):
             validation = result.get("validation", [])
-            latest_tools = {step["tool"]: step["status"] for step in steps if not step.get("deferred")}
+            latest_tools = {step["tool"]: step["status"] for step in steps
+                            if not (step.get("deferred") or step.get("repeated"))}
             ready = bool(steps) and "error" not in latest_tools.values() and (
-                not validation or validation[-1]["status"] != "failed"
+                not validation or (validation[-1]["status"] != "failed"
+                                   and not any(check.get("missing_deliverable") for check in validation[-1]["checks"]))
             ) and not result["request_scope"]["unresolved"]
             if ready and temporary and prepared_after is not None:
                 saved = save_working_table(store, dataset, prepared_after, provider)
@@ -271,7 +273,7 @@ def analyze(
             else:
                 st.session_state.pop("working_table", None)
         trace = None
-        if steps:
+        if steps or result.get("validation"):
             scopes = [
                 item["analysis_scope"] for item in tool_artifacts(messages, rejected)
                 if "analysis_scope" in item
@@ -532,7 +534,10 @@ def show_turn(turn: Turn):
             retry_note = " · 已重试一次" if len(validation) > 1 else ""
             render(f"{label}{retry_note}")
             if last == "passed":
-                st.caption("已核对可识别的筛选范围、受支持的统计量和常见结论措辞。")
+                if trace["request_scope"].get("required_operations"):
+                    st.caption("已逐项核对本轮计划的输出及其数据范围。")
+                else:
+                    st.caption("已核对可识别的筛选范围、受支持的统计量和常见结论措辞。")
             elif last == "limited" and any(check.get("scope_comparison", {}).get("status") == "limited"
                                           for check in validation[-1]["checks"]):
                 st.caption("筛选范围只核对了一部分。打开「校验结果」查看哪些条件尚待确认。")

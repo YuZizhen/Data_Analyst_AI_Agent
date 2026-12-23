@@ -229,6 +229,26 @@ def test_combined_preview_keeps_analysis_without_duplicate_markdown_table(tmp_pa
     assert count["row_count"]["rows"] == 2
 
 
+def test_combined_preview_does_not_turn_an_average_into_a_row_value(tmp_path):
+    csv = tmp_path / "shipments.csv"
+    csv.write_text("parcel,price_cents\nP1,200\nP2,400\n", encoding="utf-8")
+    model = ScriptedModel([
+        call_tool("dataset_preview", "preview"),
+        call_tool("aggregate_column", "mean", value_column="price_cents", statistic="mean"),
+        AIMessage(content="The average is 300 cents, and both parcels cost 300 cents each."),
+    ])
+    result = agent.build_agent(model, csv_path=csv, output_dir=tmp_path).invoke({
+        "messages": [{"role": "user", "content": "Let me look at the parcels. What's their typical cost on average?"}],
+    })
+    answer = result["messages"][-1].text
+    assert "mean of price_cents is **300**" in answer and "preview" in answer
+    assert "each" not in answer
+    preview, _ = agent.tool_artifacts(result["messages"])
+    assert preview["table"]["data"] == [["P1", 200], ["P2", 400]]
+    checks = result["validation"][-1]["checks"]
+    assert any(check["label"] == "预览内容" and check["status"] == "passed" for check in checks)
+
+
 def test_browser_reports_an_empty_reply_without_claiming_analysis_finished(monkeypatch):
     model = ScriptedModel([AIMessage(content=""), AIMessage(content="\n")])
     monkeypatch.setattr(agent, "build_model", lambda *args, **kwargs: model)
@@ -301,6 +321,57 @@ def test_browser_renders_the_filtered_rows_and_the_formula_totals(monkeypatch):
     assert [round(row["value"], 2) for row in step["evidence"]["group_summary"]["groups"]] == [16080.75, 6678, 3440]
     assert turn.trace["validation"][-1]["status"] == "passed"
     assert any(item["label"] == "分组比较范围" for item in turn.trace["validation"][-1]["checks"])
+    assert not model.prompts
+
+
+def test_browser_shows_the_mean_and_the_preview_in_the_same_reply(monkeypatch):
+    store = table_store.TableStore(table_store.DATASET_DIRECTORY)
+    entry = store.save_original("orders.csv", b"warehouse,weight_kg\nEast,2\nEast,6\nWest,100\n")
+    monkeypatch.setattr(agent, "build_model", lambda *args, **kwargs: ScriptedModel([]))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py", default_timeout=25).run()
+    app.selectbox[0].set_value(entry.key).run()
+    app.chat_input[0].set_value("只看 warehouse = East，算 weight_kg 的均值并预览数据。").run()
+    app.run()
+    assert not app.exception
+    turn, = app.session_state.turns
+    assert [step["tool"] for step in turn.trace["steps"]] == ["filter_rows", "aggregate_column", "dataset_preview"]
+    assert "**4**" in turn.messages[-1].text
+    assert turn.trace["validation"][-1]["status"] == "passed"
+    assert app.dataframe[-1].value["weight_kg"].tolist() == [2, 6]
+
+
+def test_browser_switches_from_hdb_to_unrelated_uploaded_schemas(monkeypatch):
+    model = ScriptedModel([])
+    monkeypatch.setattr(agent, "build_model", lambda *args, **kwargs: model)
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py", default_timeout=25).run()
+    app.chat_input[0].set_value("Only town = BISHAN. What is the average resale price?").run()
+    app.run()
+    assert app.session_state.working_table.frame["town"].tolist() == ["BISHAN", "BISHAN"]
+
+    for filename, csv, question, field, values, answer in (
+        ("delivery.csv", "Delivery Zone,Transit-Minutes\nEast,8\nWest,999\nEast,12\n",
+         "Only delivery_zone = East. Calculate avg transit_minutes and preview the table.",
+         "Transit-Minutes", [8, 12], 10),
+        ("factory.csv", "车间,工时（分钟）\n甲,9\n乙,700\n甲,15\n",
+         "只看 车间 = 甲，算 工时(分钟) 的均值并预览。",
+         "工时（分钟）", [9, 15], 12),
+        ("service.csv", "Priority_Level,Wait Seconds\n2,20\n1,800\n2,40\n",
+         "Only priority-level = 2. Calculate mean Wait Seconds and preview the table.",
+         "Wait Seconds", [20, 40], 30),
+    ):
+        entry = (filename, csv.encode("utf-8"), "text/csv")
+        app.file_uploader[0].set_value(entry).run()
+        assert not app.exception and not app.session_state.turns
+        assert "working_table" not in app.session_state
+        app.chat_input[0].set_value(question).run()
+        app.run()
+        assert not app.exception
+        turn, = app.session_state.turns
+        assert turn.trace["dataset"]["name"] == filename and "town" not in turn.trace["dataset"]["columns"]
+        assert "**%d**" % answer in turn.messages[-1].text
+        assert turn.trace["steps"][1]["parameters"]["value_column"] == field
+        assert app.dataframe[-1].value[field].tolist() == values
+        assert turn.trace["validation"][-1]["status"] == "passed"
     assert not model.prompts
 
 

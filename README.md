@@ -4,8 +4,8 @@ A self-validating data analysis agent built with **LangChain**, **LangGraph**, *
 
 ## What makes it different
 
-- **Dynamic tool selection.** The model chooses inspection, cleaning, statistics, and chart tools based on the question and the current table. A single request can filter rows, compute a statistic, and create several reports.
-- **Self-validation and recovery.** A LangGraph node checks the data scope, independently recomputes supported statistics, and scans the draft for common claims that exceed the evidence. It can send the analysis back for one correction within the tool budget.
+- **Dynamic tool selection.** A question can request several outputs from the same data scope. The agent plans the requested tools and arguments, applies filters and cleaning before dependent operations, and returns the results together. Clear requests use the table schema directly, while conversational requests can use a structured model plan.
+- **Self-validation and recovery.** A LangGraph node checks the data scope, independently recomputes supported statistics, and verifies the completion of each planned output. A missing output is listed in the execution record. The model-driven path can retry once within the tool budget.
 - **Traceable and reproducible preparation.** The browser keeps originals and cleaned versions, shows the cleaning code, and exports a replay script. Each analysis record captures the dataset hash, tool parameters, results, and any validation attempts.
 
 ## Current functionality

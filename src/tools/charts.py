@@ -14,6 +14,8 @@ from .formulas import formula_values
 
 Aggregation = Literal["mean", "median", "sum", "count"]
 AGGREGATION_LABELS = {"mean": "Average", "median": "Median", "sum": "Total"}
+MAX_NAMED_TIES = 5
+MAX_LISTED_PERIODS = 60
 GROUP_STATISTICS = {
     "mean": ("平均值", "mean"), "median": ("中位数", "median"), "sum": ("总和", "total"), "count": ("记录数", "row count"),
 }
@@ -36,29 +38,50 @@ def group_results(table, groups, values):
     return displayed.to_string(), summary
 
 
-def grouped_answer(result: dict, *, chinese: bool) -> str:
+def group_extremes(ranked: pd.Series) -> dict:
+    """Find the leading and trailing groups across all groups, including those not displayed."""
+    if ranked.empty:
+        return {}
+    return {
+        name: {"value": float(value), "groups": ["(Missing)" if pd.isna(group) else str(group) for group in ranked.index[ranked == value]]}
+        for name, value in (("highest", ranked.max()), ("lowest", ranked.min()))
+    }
+
+
+def grouped_answer(result: dict, *, chinese: bool, lowest_first: bool = False) -> str:
     group = result["group_column"]
     field = result["value_column"]
     zh, en = GROUP_STATISTICS[result["aggregation"]]
     if not result["groups"]:
         return "当前范围没有可显示的分组结果。" if chinese else "There are no group results for the current scope."
     first = result["groups"][0]
-    leading = [row for row in result["groups"] if row["value"] == first["value"]]
     value = f"{first['value']:,.12g}"
     used, total = result["rows_used"], result["working_rows"]
     shown, all_groups = len(result["groups"]), result["group_count"]
+    order = ("lowest", "highest") if lowest_first or result.get("ascending") else ("highest", "lowest")
+    extremes = []
+    for name in order:
+        entry = result["extremes"][name]
+        names = entry["groups"][:MAX_NAMED_TIES]
+        joined = ("、" if chinese else ", ").join(names)
+        if len(entry["groups"]) > len(names):
+            joined += f" 等 {len(entry['groups']):,} 组" if chinese else f" and {len(entry['groups']) - len(names):,} more"
+        label = {"highest": "最高值", "lowest": "最低值"}[name] if chinese else name
+        extremes.append((label, f"{entry['value']:,.12g}", joined))
+    if result["extremes"]["highest"]["value"] == result["extremes"]["lowest"]["value"]:
+        extremes = extremes[:1]
     if chinese:
         metric = f"「{field}」的{zh}" if field else zh
         line = f"按「{group}」计算{metric}。"
         if all_groups == 1:
             return f"{line} 当前范围只有「{first['group']}」一个有效分组，统计值为 **{value}**，使用了 {used:,} 条有效记录。"
-        line += f"最高值为 **{value}**（{'、'.join(row['group'] for row in leading)}）。"
+        line += "".join(f"{label}为 **{number}**（{names}）。" for label, number, names in extremes)
         return f"{line} 结果展示 {all_groups:,} 组中的 {shown:,} 组。本次分组统计使用了 {total:,} 条记录中的 **{used:,} 条**有效记录。"
-    labels = ", ".join(row["group"] for row in leading)
     metric = f"{en} of {field}" if field else en
     if all_groups == 1:
         return f"The {metric} for {first['group']} is **{value}**, using {used:,} valid rows. The current scope has one usable group."
-    return (f"Grouped the {metric} by {group}. The highest value is **{value}** ({labels}). "
+    leaders = " ".join(f"The {label} value is **{number}** ({names})." for label, number, names in extremes)
+    return (f"Grouped the {metric} by {group}. {leaders} "
             f"Showing {shown:,} of {all_groups:,} groups, using {used:,} of {total:,} rows.")
 
 
@@ -117,6 +140,7 @@ def group_distribution_report(
 def average_by_group(
     group_column: str, value_column: str | None = None, top_n: int = 10,
     runtime: ToolRuntime[AnalysisContext] = None, aggregation: Aggregation = "mean",
+    ascending: bool = False,
 ) -> tuple[str, dict]:
     """Calculate group statistics without a chart: mean, median, total, or row count.
 
@@ -125,6 +149,7 @@ def average_by_group(
         value_column: Name of the numeric column. Omit when counting all rows.
         top_n: Number of groups to return, between 1 and 25.
         aggregation: Statistic per group. Pass sum for totals or count for row counts.
+        ascending: List the lowest groups first. Set true when the user asks for the lowest or smallest groups.
     """
     df = working_frame(runtime.context, runtime.state) if runtime else load_dataset()
     try:
@@ -138,12 +163,12 @@ def average_by_group(
         return str(error), {}
 
     ranked = summarize_groups(groups, values, aggregation)
-    table = ranked.nlargest(top_n)
+    table = ranked.nsmallest(top_n) if ascending else ranked.nlargest(top_n)
     displayed, summary = group_results(table, groups, values)
-    return f"{label} by {group_column} (descending):\n{displayed}", {"group_summary": {
+    return f"{label} by {group_column} ({'ascending' if ascending else 'descending'}):\n{displayed}", {"group_summary": {
         "aggregation": aggregation, "group_column": group_column, "value_column": value_column,
         "rows_used": int(values.count()), "working_rows": len(df), "group_count": len(ranked),
-        "groups": summary,
+        "ascending": ascending, "extremes": group_extremes(ranked), "groups": summary,
     }}
 
 
@@ -165,7 +190,7 @@ def formula_group_totals(
     displayed, summary = group_results(ranked.nlargest(25), groups, values)
     evidence = {"aggregation": "sum", "group_column": group_column, "value_column": value_column,
                 "expression": expression, "rows_used": int(values.count()), "working_rows": len(frame),
-                "group_count": len(ranked), "groups": summary}
+                "group_count": len(ranked), "ascending": False, "extremes": group_extremes(ranked), "groups": summary}
     return f"Calculated {value_column} = {expression} per row, then summed by {group_column}.\n{displayed}", {"group_summary": evidence}
 
 
@@ -176,6 +201,7 @@ def group_report(
     value_column: str | None = None,
     aggregation: Aggregation = "mean",
     top_n: int = 10,
+    ascending: bool = False,
 ) -> tuple[str, dict]:
     """Compare categories or rank groups as a horizontal bar chart in a PNG report.
 
@@ -183,7 +209,8 @@ def group_report(
         group_column: Category column used to group CSV rows.
         value_column: Numeric CSV column to aggregate. Omit for row counts.
         aggregation: Statistic to compute in each group: mean, median, sum, or row count.
-        top_n: Number of highest-ranking groups to show, between 1 and 25.
+        top_n: Number of groups to show, between 1 and 25.
+        ascending: Show the lowest groups first. Set true when the user asks for the lowest or smallest groups.
     """
     if not 1 <= top_n <= 25:
         raise ToolException("top_n must be between 1 and 25.")
@@ -194,9 +221,9 @@ def group_report(
     ranked = summarize_groups(groups, values, aggregation)
     if ranked.empty:
         raise ToolException("There are no rows to group.")
-    table = ranked.nlargest(top_n)
+    table = ranked.nsmallest(top_n) if ascending else ranked.nlargest(top_n)
     display_labels = ["(Missing)" if pd.isna(group) else str(group) for group in table.index]
-    subtitle = f"Top {len(table):,} of {len(ranked):,} groups | {values.count():,} of {len(df):,} rows used"
+    subtitle = f"{'Lowest' if ascending else 'Top'} {len(table):,} of {len(ranked):,} groups | {values.count():,} of {len(df):,} rows used"
     title = f"{label} by {group_column}"
 
     def draw(axes):
@@ -216,7 +243,7 @@ def group_report(
     artifact["group_summary"] = {
         "aggregation": aggregation, "group_column": group_column, "value_column": value_column,
         "rows_used": int(values.count()), "working_rows": len(df), "group_count": len(ranked),
-        "groups": summary,
+        "ascending": ascending, "extremes": group_extremes(ranked), "groups": summary,
     }
     return f"PNG report created. {title}\n{subtitle}\n{displayed}", artifact
 
@@ -277,7 +304,12 @@ def trend_report(
     last = f"Last {table.index[-1]} = {table.iloc[-1]:,.8g}"
     low = f"Minimum {table.min():,.8g} in {table.idxmin()}"
     high = f"Maximum {table.max():,.8g} in {table.idxmax()}"
-    return f"PNG report created. {title}\n{subtitle}\n{first}. {last}. {low}. {high}.", artifact
+    text = f"PNG report created. {title}\n{subtitle}\n{first}. {last}. {low}. {high}."
+    if len(table) <= MAX_LISTED_PERIODS:
+        text += "\nAll observed periods:\n" + "\n".join(f"- {period}: {value:,.8g}" for period, value in table.items())
+    else:
+        text += f"\nOnly these key periods are listed out of {len(table):,}. See the chart for the rest."
+    return text, artifact
 
 
 @tool(response_format="content_and_artifact", parse_docstring=True)

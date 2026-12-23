@@ -17,7 +17,7 @@ class Activity:
     tool_call_id: str = ""
 
 
-METRIC_LABELS = {"mean": "平均值", "median": "中位数", "sum": "总和", "min": "最小值", "max": "最大值"}
+METRIC_LABELS = {"mean": "平均值", "median": "中位数", "sum": "总和", "min": "最小值", "max": "最大值", "std": "样本标准差"}
 PERIOD_LABELS = {"day": "天", "week": "周", "month": "月", "quarter": "季度", "year": "年"}
 PREDICTION_MODELS = {"decision_tree": "单棵决策树", "linear_regression": "线性回归", "ridge": "岭回归", "random_forest": "随机森林"}
 FILTER_LABELS = {
@@ -89,7 +89,7 @@ def describe_call(name: str, args: dict) -> Activity | None:
             top_n = params.get("top_n")
             detail = f"按{group_column}分组，计算{metric}"
             if isinstance(top_n, int) and 1 <= top_n <= 25:
-                detail += f"，按结果降序取前 {top_n} 组"
+                detail += f"，按结果{'升序' if params.get('ascending') else '降序'}取前 {top_n} 组"
             detail += "。"
             if name == "group_report":
                 return Activity("绘制分组柱状图", "chart", (detail,))
