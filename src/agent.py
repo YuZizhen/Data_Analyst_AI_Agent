@@ -55,6 +55,7 @@ from src.tools.charts import grouped_answer
 from src.tools.dataset import finite_numbers, numeric_column
 from src.tools.formulas import formula_values
 from src.tools.rows import statistic_answer
+from src.plan_answer import answer_with_plan, resume_choice, suits_query_plan
 from src.request_scope import (
     DELIMITER, LOWEST_FIRST, TEXT_ONLY, RankFields, ScopeLabels, category_followup, clauses, parse_request_scope,
     quoted_end, resolve_field, resolve_observed_labels, resolve_rank_fields,
@@ -559,13 +560,13 @@ def build_model(provider: str | None = None, model_name: str | None = None, *, a
     return ChatOpenAI(model=model_name, api_key=api_key, timeout=30)
 
 
-def build_agent(model=None, *, csv_path: Path = DATA_PATH, output_dir: Path = DEFAULT_OUTPUT_DIR):
+def build_agent(model=None, *, csv_path: Path = DATA_PATH, output_dir: Path = DEFAULT_OUTPUT_DIR, use_query_plan: bool = False):
     csv_path = Path(csv_path).resolve()
     source = csv_path.name
     if csv_path == DATA_PATH:
         source += " (synthetic demo)"
     context = AnalysisContext(load_dataset(csv_path), source, Path(output_dir).resolve())
-    return build_analysis_graph(build_model() if model is None else model, context)
+    return build_analysis_graph(build_model() if model is None else model, context, use_query_plan=use_query_plan)
 
 
 def first_preparation_call(calls):
@@ -704,8 +705,11 @@ def ranking_summary(ranking: dict, *, chinese: bool, demo: bool) -> str:
     return "\n\n".join(sections)
 
 
-def build_analysis_graph(model, context: AnalysisContext):
-    """Bind the shared workflow to a dataset and a report directory."""
+def build_analysis_graph(model, context: AnalysisContext, *, use_query_plan: bool = False):
+    """Bind the shared workflow to a dataset and a report directory.
+
+    With use_query_plan, statistics are answered from a checked query plan. Other questions still use the default workflow.
+    """
     tool_options = {"parallel_tool_calls": False} if isinstance(model, ChatOpenAI) else {}
     model_with_tools = model.bind_tools(ANALYSIS_TOOLS, **tool_options)
     tool_catalog = {name: {"purpose": tool.description.splitlines()[0],
@@ -804,6 +808,20 @@ def build_analysis_graph(model, context: AnalysisContext):
                      {"rows": len(frame), "steps": list(prepared.steps) if prepared else []})
             result = result.model_copy(update={"artifact": {**(result.artifact or {}), "analysis_scope": scope}})
         return result
+
+    def query_plan(state: AnalysisState):
+        messages = state["messages"]
+        if not hasattr(model, "with_structured_output"):
+            return {}
+        everything = {"reset": False, "unresolved": [], "has_alternatives": False, "conditions": []}
+        prepared, _ = rebase_analysis_filters(context.dataset, state.get("prepared"), state.get("selected_version"), everything, broaden=True)
+        answer = resume_choice(messages, prepared, context.dataset, model)
+        if answer is None and suits_query_plan(messages, context.dataset):
+            answer = answer_with_plan(messages[-1].text, prepared, context.dataset, model)
+        if answer is None:
+            return {}
+        return {"pending_scope_choice": None, "input_working_table": prepared,
+                "input_preparation": list(prepared.steps) if prepared else [], **answer}
 
     def read_request(state: AnalysisState, runtime: Runtime[AnalysisContext]):
         question = next((message.text for message in reversed(state["messages"]) if isinstance(message, HumanMessage)), "")
@@ -1222,7 +1240,6 @@ def build_analysis_graph(model, context: AnalysisContext):
         .add_node("tools", ToolNode(ANALYSIS_TOOLS, handle_tool_errors=True, wrap_tool_call=guard_preparation))
         .add_node("preview_answer", preview_answer)
         .add_node("validate", validate)
-        .add_edge(START, "read_request")
         .add_conditional_edges("read_request", entry,
                                ["clarify_scope", "request_preview", "rerun_confirmed", "chart_ranking", "analyst",
                                 "execute_row_step", "row_answer"])
@@ -1237,6 +1254,12 @@ def build_analysis_graph(model, context: AnalysisContext):
         .add_conditional_edges("validate", after_validation, ["analyst", END])
         .add_edge("preview_answer", END)
     )
+    if use_query_plan:
+        graph.add_node("query_plan", query_plan)
+        graph.add_edge(START, "query_plan")
+        graph.add_conditional_edges("query_plan", lambda state: END if "request_scope" in state else "read_request", ["read_request", END])
+    else:
+        graph.add_edge(START, "read_request")
     return graph.compile().bind(context=context)
 
 
@@ -1246,7 +1269,7 @@ def print_answer(agent, question: str, prepared: PreparedDataset | None = None, 
     result = agent.invoke({"messages": [*history, HumanMessage(content=question)], "prepared": prepared})
     messages = result["messages"][len(history):]
     if scope_prompt is not None:
-        scope_prompt[:] = [messages[-1]] if result.get("pending_scope_choice") else []
+        scope_prompt[:] = [messages[-1]] if result.get("pending_scope_choice") or messages[-1].response_metadata.get("plan_choice") else []
     print(f"\nAnswer:\n{messages[-1].text}")
     for step in tool_trace(messages, result.get("rejected_tool_calls", [])):
         if review := step.get("evidence", {}).get("candidate_review"):
@@ -1296,7 +1319,7 @@ def tool_trace(messages, rejected=()) -> list[dict]:
     evidence_fields = (
         "row_change", "overview", "profile", "column_values", "relationship_ranking", "feature_importance",
         "pairwise_correlation", "group_summary", "group_distribution", "trend_summary", "distribution_summary",
-        "candidate_review", "prediction_evaluation", "row_count", "ranked_rows", "column_statistic",
+        "candidate_review", "prediction_evaluation", "row_count", "ranked_rows", "column_statistic", "plan_result",
     )
     for message in messages:
         if isinstance(message, AIMessage) and message.tool_calls:
@@ -1351,6 +1374,7 @@ def main():
     parser.add_argument("--model", help="Override the selected provider's model name or tag")
     parser.add_argument("--csv", type=Path, default=DATA_PATH, help="CSV to analyze")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="Report directory")
+    parser.add_argument("--query-plan", action="store_true", help="Answer statistics from a checked query plan (experimental)")
     parser.add_argument("--question", help="Run a single question instead of opening the interactive prompt")
     args = parser.parse_args()
     try:
@@ -1358,7 +1382,7 @@ def main():
     except (ValueError, OpenAIError) as error:
         parser.error(str(error))
     try:
-        agent = build_agent(model, csv_path=args.csv, output_dir=args.output_dir)
+        agent = build_agent(model, csv_path=args.csv, output_dir=args.output_dir, use_query_plan=args.query_plan)
     except (OSError, ValueError) as error:
         parser.error(f"Could not load CSV: {error}")
 

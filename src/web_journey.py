@@ -6,6 +6,7 @@ from src.tools.candidates import review_counts
 PURPOSES = {
     "dataset_overview": "先确认列名和数据规模，再选择适合的计算方法。",
     "dataset_preview": "抽看数据行可以确认字段含义和实际录入格式。",
+    "run_query_plan": "先把问题填成固定格式的查询计划，检查通过后由代码计算。",
     "count_rows": "数当前工作表中的每条记录，包括其他字段缺失的行。",
     "aggregate_column": "用范围内该列的有效数值计算一个整体指标。",
     "formula_group_totals": "先用每行的字段值计算公式，再比较各组的合计。",
@@ -77,6 +78,8 @@ def summarize_evidence(evidence: dict) -> tuple[list[str], list[dict]]:
         tables.append({"title": "分组统计结果", "rows": [
             {"分组": row["group"], "数值": row["value"], "有效行数": row.get("valid_rows")} for row in groups["groups"]
         ]})
+    if result := evidence.get("plan_result"):
+        notes.append(f"范围内共有 {result['used']:,} 条记录。")
     if count := evidence.get("row_count"):
         notes.append(f"当前范围共有 {count['rows']:,} 条记录，包含字段缺失的记录。")
     if stat := evidence.get("column_statistic"):

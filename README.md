@@ -100,6 +100,21 @@ python -m src.agent --csv path/to/sales.csv --output-dir reports/sales --questio
 
 The demo CSV supports group comparisons, histograms, and scatter plots. Time trends need a date column. The interactive CLI retains the prepared data until you ask to restore the original dataset or exit. Include any other context you want the analysis to use in each question.
 
+### Query plan (experimental)
+
+Turn on “先填表再计算（试用）” in the sidebar, or pass `--query-plan` on the command line. It is off by default.
+
+The model then fills in a fixed-format query plan instead of choosing tools: which records count, what to calculate, how to group, and the order. Code checks the plan against the question and the table, and calculates the result. The answer starts with “我的理解”, which is written from the plan itself, so a wrong reading is visible. When the plan does not pass the checks, the agent asks which reading you mean and continues from your choice. General questions such as “欧拉公式是什么” are answered from the model's own knowledge and marked as such.
+
+The plan covers sums, averages, counts, grouping, ordering, differences, and shares. Charts, data preparation, predictions, follow-up questions, and requests with several results still use the default workflow.
+
+To compare both workflows on the question bank with a local Ollama model:
+
+```bash
+python -m evals.run --system planned --split dev
+python -m evals.run --system agent --split dev
+```
+
 ### Data preparation
 
 Upload a UTF-8 CSV from any domain, including a CSV exported from a database. Use the file's actual field names or describe the scope in natural language. For example, ask “Use only rows where the market is Singapore, then compare average unit price by product category.” Text filters ignore case and surrounding whitespace. They support exact matches, exclusions, lists, and literal substring matches. Ordered comparisons use numbers or a column already converted to dates. For non-ISO dates, give the date format explicitly.

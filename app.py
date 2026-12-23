@@ -25,6 +25,7 @@ from src.agent import (
     tool_trace,
 )
 from src import table_store
+from src.plan_answer import PLAN_TOOL
 from src.table_store import SavedTable, TableStore
 from src.tools import DATA_PATH, DEFAULT_PREVIEW_ROWS, AnalysisContext, PreparedDataset
 from src.tools.candidates import REASONS, STATUS_LABELS, review_counts
@@ -185,7 +186,7 @@ def split_save_request(question: str) -> tuple[str, bool]:
 
 def analyze(
     question: str, dataset: Dataset, store: TableStore, provider: str, model_name: str, api_key: str,
-    show_activity: Callable[[list[Activity]], None],
+    show_activity: Callable[[list[Activity]], None], use_query_plan: bool = False,
 ) -> Turn:
     activity: list[Activity] = []
     analysis_question, save_requested = split_save_request(question)
@@ -212,7 +213,8 @@ def analyze(
         ]
         with TemporaryDirectory(prefix="analyst-") as directory:
             context = AnalysisContext(dataset.source_frame, dataset.original.name, Path(directory).resolve())
-            graph = build_analysis_graph(model, context)
+            # Saving a version needs the filter steps that only the default workflow is asked to keep.
+            graph = build_analysis_graph(model, context, use_query_plan=use_query_plan and not save_requested)
             selected = PreparedDataset(dataset.frame, dataset.selected.steps) if dataset.selected.steps else None
             inputs = {"messages": [*history, HumanMessage(content=analysis_question)], "prepared": prepared_before,
                       "selected_version": selected}
@@ -524,6 +526,8 @@ def show_turn(turn: Turn):
                 if filters := scope_filter_text(scope["filters"]):
                     st.caption(filters)
         st.markdown(turn.messages[-1].text.strip() or "模型没有返回可显示的回复。")
+        if trace and any(step["tool"] == PLAN_TOOL and step["status"] == "success" for step in trace["steps"]):
+            st.caption("数字由代码计算。请看「我的理解」是不是你的意思，每个条件对应的原话在执行记录里。")
         if trace and (validation := trace.get("validation")):
             last = validation[-1]["status"]
             label, render = {
@@ -602,6 +606,11 @@ def main():
             )
             st.caption("问题、字段信息和工具结果会发送给 OpenAI。")
 
+        use_query_plan = st.toggle(
+            "先填表再计算（试用）", key="use_query_plan",
+            help="让模型先把问题填成查询计划，检查通过后由代码计算。适用于求和、平均、计数、分组、排序、差值和占比，其他问题仍用原来的流程。",
+        )
+
         scope = (dataset.selected.key, provider)
         if st.session_state.get("scope") != scope:
             st.session_state.scope = scope
@@ -672,6 +681,11 @@ def main():
                     if area.button(label, width="stretch"):
                         example = label
 
+            if (choice := latest[-1].response_metadata.get("plan_choice")) and use_query_plan and choice["options"]:
+                for number, option in enumerate(choice["options"], 1):
+                    if st.button(option["label"], key=f"plan-choice-{latest[-1].id}-{number}", width="stretch"):
+                        example = option["label"]
+
     question = st.chat_input("输入你的分析问题…") or example
     if question and question.strip():
         question = question.strip()
@@ -683,7 +697,7 @@ def main():
             def show_activity(steps):
                 progress_slot.html(activity_html(steps, running=True))
 
-            turn = analyze(question, dataset, store, provider, model_name, api_key, show_activity)
+            turn = analyze(question, dataset, store, provider, model_name, api_key, show_activity, use_query_plan)
         st.session_state.turns.append(turn)
         st.rerun()
 

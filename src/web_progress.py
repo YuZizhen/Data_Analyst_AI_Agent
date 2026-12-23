@@ -6,6 +6,7 @@ from html import escape
 from langchain.messages import AIMessage
 
 from src.agent import first_preparation_call, tool_parameters
+from src.plan_answer import PLAN_TOOL
 from src.tools.candidates import CANDIDATE_TOOLS
 
 
@@ -40,6 +41,8 @@ def describe_call(name: str, args: dict) -> Activity | None:
         metric = "记录数"
 
     match name:
+        case _ if name == PLAN_TOOL:
+            return Activity("按查询计划计算", details=(params["summary"], *params.get("evidence", [])))
         case "dataset_overview":
             return Activity("查看数据结构", details=("读取列名、数据类型和总行数。",))
         case "dataset_preview":
@@ -130,7 +133,7 @@ def describe_call(name: str, args: dict) -> Activity | None:
 
 def activity_for_update(update):
     for node, state in update.items():
-        if node not in {"analyst", "request_preview", "chart_ranking", "execute_row_step"}:
+        if node not in {"analyst", "request_preview", "chart_ranking", "execute_row_step", "query_plan"}:
             continue
         for message in (state or {}).get("messages", []):
             if not isinstance(message, AIMessage):
