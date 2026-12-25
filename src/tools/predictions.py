@@ -1,11 +1,7 @@
-"""Regression tools with explicit model selection and held-out results."""
-
-from typing import Literal
+"""Regression with explicit model selection and held-out results."""
 
 import numpy as np
 import pandas as pd
-from langchain.tools import ToolRuntime, tool
-from langchain_core.tools import ToolException
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
@@ -17,11 +13,9 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeRegressor
 
-from .candidates import candidates_for_tool
-from .dataset import AnalysisContext, column, numeric_column, working_frame
+from .candidates import review_candidates, review_counts
+from .dataset import AnalysisError, column, numeric_column
 
-Model = Literal["decision_tree", "linear_regression", "ridge", "random_forest"]
-Split = Literal["random", "chronological", "cross_validation"]
 MIN_VALID_ROWS = 30
 MAX_MODEL_ROWS = 12_000
 MAX_CATEGORIES = 64
@@ -37,35 +31,26 @@ MODELS = {
 }
 
 
-def prediction_candidates(frame, target_column, target, candidate_columns, method, runtime):
-    review = candidates_for_tool(runtime, frame, target_column, target, candidate_columns, method)
-    if not review.values:
-        raise ToolException("No eligible candidate factors in the working data. See the candidate review for details.")
-    numeric = [row["field"] for row in review.evidence["fields"] if row["status"] == "included" and row["kind"] == "numeric"]
-    categorical = [name for name in review.values if name not in numeric]
-    return review.values, numeric, categorical
-
-
 def validation_partitions(frame, target, split, test_size, time_column):
     if split != "cross_validation" and not 0 < test_size < 1:
-        raise ToolException("test_size must be between 0 and 1.")
+        raise AnalysisError("test_size must be between 0 and 1.")
     if split != "chronological" and time_column:
-        raise ToolException("Use split='chronological' when specifying time_column.")
+        raise AnalysisError("Use split='chronological' when specifying time_column.")
     evidence = {"split": split, "test_size": None if split == "cross_validation" else test_size,
                 "split_seed": None if split == "chronological" else RANDOM_SEED}
     if split == "chronological":
         if not time_column or time_column == target.name:
-            raise ToolException("Choose a date column distinct from the target for a chronological split.")
+            raise AnalysisError("Choose a date column distinct from the target for a chronological split.")
         raw_dates = column(frame, time_column).loc[target.index]
         if pd.api.types.is_numeric_dtype(raw_dates):
-            raise ToolException("Convert the chronological split field to dates or ISO date text first.")
+            raise AnalysisError("Convert the chronological split field to dates or ISO date text first.")
         dates = pd.to_datetime(raw_dates, format="mixed", errors="coerce", utc=True).dropna().sort_values(kind="stable")
         if len(dates) < MIN_VALID_ROWS or dates.nunique() < 2:
-            raise ToolException(f"A chronological split needs {MIN_VALID_ROWS} rows with usable dates and at least two distinct dates.")
+            raise AnalysisError(f"A chronological split needs {MIN_VALID_ROWS} rows with usable dates and at least two distinct dates.")
         counts = dates.value_counts(sort=False).sort_index().cumsum()
         choices = counts[counts.between(2, len(dates) - 2)]
         if choices.empty:
-            raise ToolException("This date boundary leaves too few rows for training or testing. Adjust the test share or scope.")
+            raise AnalysisError("This date boundary leaves too few rows for training or testing. Adjust the test share or scope.")
         boundary = (choices - len(dates) * (1 - test_size)).abs().idxmin()
         train = dates[dates <= boundary]
         test = dates[dates > boundary]
@@ -76,7 +61,7 @@ def validation_partitions(frame, target, split, test_size, time_column):
     elif split == "random":
         test_count = int(np.ceil(len(target) * test_size))
         if min(test_count, len(target) - test_count) < 2:
-            raise ToolException("Leave at least two records in each of the train and test sets.")
+            raise AnalysisError("Leave at least two records in each of the train and test sets.")
         train, test = train_test_split(target, test_size=test_size, random_state=RANDOM_SEED)
     else:
         if len(target) > MAX_MODEL_ROWS:
@@ -99,35 +84,44 @@ def encoded_frame(values, index, numeric, categorical):
 
 
 def assess_model(
-    runtime, target_column, candidate_columns, method, *,
+    frame, target_column, method, *, notify, confirmed=frozenset(),
     model="random_forest", split="cross_validation", test_size=0.2, time_column=None, inputs=None,
 ):
-    frame = working_frame(runtime.context, runtime.state)
+    """Train and test a model. Return the tested folds, the evidence and the review of the input columns.
+
+    notify receives progress events.
+    """
     target = numeric_column(frame, target_column).dropna()
     available_rows = len(target)
     if available_rows < MIN_VALID_ROWS:
-        raise ToolException(
-            f"Prediction needs at least {MIN_VALID_ROWS} usable target rows. The working data have {available_rows}. "
-            "Descriptive associations are available through rank_relationships."
+        raise AnalysisError(
+            f"Prediction needs at least {MIN_VALID_ROWS} usable target rows. The working data have {available_rows}."
         )
     if target.nunique() < 2:
-        raise ToolException("The numeric target must vary across rows.")
-    values, numeric, categorical = prediction_candidates(frame, target_column, target, candidate_columns, method, runtime)
+        raise AnalysisError("The numeric target must vary across rows.")
+    notify({"event": "candidate_review", "stage": "start", "tool": method, "target": target_column})
+    review = review_candidates(frame, target_column, target, None if inputs is None else list(inputs), method=method, confirmed=confirmed)
+    notify({"event": "candidate_review", "stage": "reviewed", "tool": method, "target": target_column, "counts": review_counts(review.evidence)})
+    values = review.values
+    if not values:
+        raise AnalysisError("No eligible input columns in the working data.")
+    numeric = [row["field"] for row in review.evidence["fields"] if row["status"] == "included" and row["kind"] == "numeric"]
+    categorical = [name for name in values if name not in numeric]
     if inputs is not None:
         if not inputs or set(inputs) != set(values):
             excluded = ", ".join(sorted(set(inputs) - set(values)))
-            raise ToolException(f"Use only eligible inputs. Unusable supplied fields: {excluded or '(none)'}."
+            raise AnalysisError(f"Use only eligible inputs. Unusable supplied fields: {excluded or '(none)'}."
                                 " Review the fields or provide other known values before estimating.")
         for name in numeric:
             try:
                 value = float(inputs[name])
             except (TypeError, ValueError) as error:
-                raise ToolException(f"Supply a numeric value for {name}.") from error
+                raise AnalysisError(f"Supply a numeric value for {name}.") from error
             if not np.isfinite(value):
-                raise ToolException(f"Supply a finite numeric value for {name}.")
+                raise AnalysisError(f"Supply a finite numeric value for {name}.")
     partitions, details, used_target = validation_partitions(frame, target, split, test_size, time_column)
     if any(train.nunique() < 2 for train, _ in partitions):
-        raise ToolException("Training target values do not vary in at least one split.")
+        raise AnalysisError("Training target values do not vary in at least one split.")
     features = encoded_frame(values, used_target.index, numeric, categorical)
     imputer = SimpleImputer(strategy="median", keep_empty_features=True)
     preprocess = ColumnTransformer([
@@ -138,10 +132,10 @@ def assess_model(
     sampled = len(used_target) < available_rows - details.get("invalid_time_rows", 0)
 
     def progress(stage, fold=None):
-        runtime.stream_writer({
+        notify({
             "event": "prediction_progress", "stage": stage, "fold": fold, "folds": len(partitions),
             "rows": len(used_target), "available_rows": available_rows, "target": target_column,
-            "model": model, "split": split, "sampled": sampled, "tool_call_id": runtime.tool_call_id,
+            "model": model, "split": split, "sampled": sampled,
         })
 
     validation, scores = [], []
@@ -187,78 +181,4 @@ def assess_model(
         }], columns=features.columns)
         evidence["estimate"] = {"value": float(fitted.predict(row)[0]), "inputs": inputs,
                                 "unseen_categories": unseen, "training_rows": len(train)}
-    return validation, evidence, progress
-
-
-def evaluation_summary(evidence):
-    rows, available = evidence["rows"], evidence["available_rows"]
-    split = evidence["split_details"]["split"]
-    label = f"{evidence['folds']}-fold validation" if split == "cross_validation" else f"{split} train/test split"
-    line = f"{label} | {rows:,} rows"
-    if evidence["sample_seed"] is not None:
-        line += f" sampled from {available:,} usable target rows (seed {evidence['sample_seed']})"
-    return f"{line} | MAE {evidence['validation_mae']:,.4g} vs. median baseline {evidence['baseline_mae']:,.4g}"
-
-
-def prediction_result(evidence):
-    verdict = "beat" if evidence["validation_mae"] < evidence["baseline_mae"] else "did not beat"
-    scores = []
-    for score in evidence["scores"]:
-        r2 = f"{score['r2']:.4g}" if score["r2"] is not None else "undefined"
-        scores.append(f"Split {score['fold']}: train {score['train_rows']:,}, test {score['test_rows']:,}, "
-                      f"MAE {score['model_mae']:.6g}, median-baseline MAE {score['baseline_mae']:.6g}, "
-                      f"RMSE {score['rmse']:.6g}, R² {r2}.")
-    details = evidence["split_details"]
-    time = (f" Date field {details['time_column']}: training through {details['train_to']}, "
-            f"testing from {details['test_from']}. Excluded {details['invalid_time_rows']:,} invalid dates.") if "time_column" in details else ""
-    return (
-        f"Model {evidence['model']} for {evidence['target']}. {evaluation_summary(evidence)}. "
-        f"The model {verdict} the training-median baseline. "
-        f"Input fields: {', '.join(evidence['fields'])}. "
-        f"Requested test share: {details['test_size']}. Split seed: {details['split_seed']}." + time + "\n" +
-        "\n".join(scores) + "\nAll preprocessing is fitted on training rows. MAE and RMSE use the target's units."
-    )
-
-
-@tool(response_format="content_and_artifact", parse_docstring=True)
-def evaluate_prediction(
-    target_column: str, runtime: ToolRuntime[AnalysisContext], candidate_columns: list[str] | None = None,
-    model: Model = "random_forest", split: Split = "random", test_size: float = 0.2, time_column: str | None = None,
-) -> tuple[str, dict]:
-    """Evaluate a supported regression model on held-out records. No field importance or individual estimate.
-
-    Args:
-        target_column: Exact numeric target column name.
-        candidate_columns: Exact input column names, or null to review eligible fields.
-        model: decision_tree (a single shallow tree), linear_regression, ridge, or random_forest.
-        split: random train/test, chronological train/test, or cross_validation using three shuffled folds.
-        test_size: Requested fraction for the test set for random or chronological split.
-        time_column: Exact date column for chronological validation, with whole dates kept together.
-    """
-    _, evidence, _ = assess_model(runtime, target_column, candidate_columns, "evaluate_prediction",
-                                  model=model, split=split, test_size=test_size, time_column=time_column)
-    return prediction_result(evidence), {"prediction_evaluation": evidence}
-
-
-@tool(response_format="content_and_artifact", parse_docstring=True)
-def predict_value(
-    target_column: str, inputs: dict[str, str | int | float | bool], runtime: ToolRuntime[AnalysisContext],
-    model: Model = "random_forest", split: Split = "random", test_size: float = 0.2, time_column: str | None = None,
-) -> tuple[str, dict]:
-    """Estimate a numeric target for one record from explicitly provided values, with held-out error.
-
-    Args:
-        target_column: Exact numeric target column name.
-        inputs: Exact feature column names mapped to user-supplied values. Only these fields are used.
-        model: decision_tree, linear_regression, ridge, or random_forest.
-        split: random train/test, chronological train/test, or cross_validation using three shuffled folds.
-        test_size: Requested test fraction for random or chronological split.
-        time_column: Exact date column for chronological validation.
-    """
-    _, evidence, _ = assess_model(runtime, target_column, list(inputs), "predict_value", model=model,
-                                  split=split, test_size=test_size, time_column=time_column, inputs=inputs)
-    estimate = evidence["estimate"]
-    warning = f" Categories unseen in the estimate's training data: {', '.join(estimate['unseen_categories'])}." if estimate["unseen_categories"] else ""
-    text = (f"Estimated {target_column}: {estimate['value']:.8g} using {estimate['training_rows']:,} training rows.{warning}\n"
-            f"{prediction_result(evidence)}\nThe held-out error describes typical performance, not an interval for this record.")
-    return text, {"prediction_evaluation": evidence}
+    return validation, evidence, review.evidence

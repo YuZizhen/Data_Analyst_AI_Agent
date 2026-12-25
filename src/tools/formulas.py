@@ -5,9 +5,8 @@ import operator
 from math import isfinite
 
 import pandas as pd
-from langchain_core.tools import ToolException
 
-from .dataset import column, finite_numbers
+from .dataset import AnalysisError, column, finite_numbers
 
 OPERATIONS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 
@@ -15,13 +14,13 @@ OPERATIONS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.m
 def formula_values(frame: pd.DataFrame, expression: str) -> pd.Series:
     expression = expression.translate(str.maketrans({"×": "*", "÷": "/", "−": "-"})).strip()
     if len(expression) > 500:
-        raise ToolException("The formula is too long.")
+        raise AnalysisError("The formula is too long.")
     try:
         tree = ast.parse(expression, mode="eval")
     except (SyntaxError, ValueError) as error:
-        raise ToolException("Use a formula with numeric columns, numbers, and arithmetic operators.") from error
+        raise AnalysisError("Use a formula with numeric columns, numbers, and arithmetic operators.") from error
     if sum(1 for _ in ast.walk(tree)) > 80:
-        raise ToolException("The formula has too many operations.")
+        raise AnalysisError("The formula has too many operations.")
 
     def calculate(node):
         if isinstance(node, ast.Name):
@@ -33,12 +32,12 @@ def formula_values(frame: pd.DataFrame, expression: str) -> pd.Series:
             return -value if isinstance(node.op, ast.USub) else value
         if isinstance(node, ast.BinOp) and (operation := OPERATIONS.get(type(node.op))):
             return operation(calculate(node.left), calculate(node.right))
-        raise ToolException("Formulas support only column names, finite numbers, +, -, *, / and parentheses.")
+        raise AnalysisError("Formulas support only column names, finite numbers, +, -, *, / and parentheses.")
 
     try:
         value = calculate(tree.body)
     except (ZeroDivisionError, OverflowError) as error:
-        raise ToolException("The formula divides by zero or exceeds the numeric range.") from error
+        raise AnalysisError("The formula divides by zero or exceeds the numeric range.") from error
     if not isinstance(value, pd.Series):
-        raise ToolException("The formula must use at least one column.")
+        raise AnalysisError("The formula must use at least one column.")
     return finite_numbers(value)

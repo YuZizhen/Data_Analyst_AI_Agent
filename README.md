@@ -1,27 +1,25 @@
 # Agentic Data Analyst
 
-A self-validating data analysis agent built with **LangChain**, **LangGraph**, **Pandas**, and **Matplotlib**. Ask a question in the browser or CLI to inspect a CSV, prepare the data, and generate downloadable PNG reports.
+A data analysis agent that fills in a checked form before it calculates, built with **LangChain**, **LangGraph**, **Pandas**, and **Matplotlib**. Ask a question in the browser or CLI to inspect a CSV, prepare the data, and generate downloadable PNG reports.
 
 ## What makes it different
 
-- **Dynamic tool selection.** A question can request several outputs from the same data scope. The agent plans the requested tools and arguments, applies filters and cleaning before dependent operations, and returns the results together. Clear requests use the table schema directly, while conversational requests can use a structured model plan.
-- **Self-validation and recovery.** A LangGraph node checks the data scope, independently recomputes supported statistics, and verifies the completion of each planned output. A missing output is listed in the execution record. The model-driven path can retry once within the tool budget.
-- **Traceable and reproducible preparation.** The browser keeps originals and cleaned versions, shows the cleaning code, and exports a replay script. Each analysis record captures the dataset hash, tool parameters, results, and any validation attempts.
+- **Form first, then calculation.** The model fills in a fixed-format query plan: which records count, what to calculate, how to group, and the order. It never calculates and never writes a number itself. Pandas does that from the plan.
+- **Checks before the calculation.** Code compares the plan with the question and the table: columns and values must exist, and every condition must come from the user's words. A plan that fails gets one correction. If it still fails, the agent asks which reading you mean.
+- **Visible reading.** Every answer states “我的理解”, which is written from the plan, so a wrong reading is easy to spot.
+- **Traceable and reproducible preparation.** The browser keeps originals and cleaned versions, shows the cleaning code, and exports a replay script. Each analysis record captures the dataset hash, the filled-in plan, the steps, and their results.
 
 ## Current functionality
 
-- Inspect the schema, row count, and actual rows of the demo data or your own CSV.
-- Profile missing values and distinct values, inspect labels, filter rows, remove missing or duplicate rows, and convert columns to number, date, or text.
-- Choose an OpenAI API model or a local Ollama model with tool-calling support.
-- Compare groups by mean, median, sum, or row count with a bar chart.
-- Count all records in the active scope, including missing values, or list the original top or bottom records with their requested columns.
-- Execute unambiguous row counts, whole-column statistics, and named grouped statistics directly. Checks cover the requested operation, selected rows, and result. Grouped answers use the tool's results, including each group's usable sample count.
-- Sum user-defined row formulas by group, for example `Calculate total net by category (net = amount * (1 - discount))`. Formulas use column names, numbers, parentheses, and the basic arithmetic operators.
-- Plot a metric over time, its distribution, or its relationship to another numeric metric.
-- Review eligible fields against a numeric target, then rank Pearson correlations for numeric fields and correlation ratios for categorical fields separately, with paired sample sizes.
-- Plot the top N predictive factors for a numeric target with percentage shares and an Other factors bar when needed.
-- Generate multiple reports from one request, or ask for a text-only answer.
-- Inspect completed tool calls and download their parameters, outcomes, and dataset hash as JSON.
+- Calculate sums, averages, medians, extremes, standard deviations, counts, shares, and differences between groups or periods.
+- Group by one or two columns, rank, follow a value over time, and list original records.
+- Draw bars, lines, pies, histograms, box plots, and scatter plots, and redraw the previous answer in another form.
+- Show whether two columns are related, or rank every column by its relation to a number.
+- Test how well a number can be predicted, estimate one case, and show which columns the prediction relies on.
+- Remove repeated or incomplete rows, convert a column, and add a column from a formula such as `net = amount * (1 - discount)`.
+- Answer several questions in one message, and continue from the previous answer.
+- Describe a table and its problems, and explain unclear column names and number codes.
+- Use an OpenAI API model or a local Ollama model with structured output.
 
 > The included HDB-style CSV contains **fictional synthetic rows for testing**, not real Singapore resale transactions. Replace it with a properly licensed public dataset when ready.
 
@@ -44,15 +42,15 @@ Start Ollama for local inference, then launch the interface from the project dir
 python -m streamlit run app.py
 ```
 
-Open `http://127.0.0.1:8501`. The sidebar lets you upload a CSV, inspect its fields, and choose Ollama or OpenAI. The demo data and local `qwen3.5:4b` are selected initially unless you have set model defaults. In Ollama mode, enter the exact tag of an installed model that supports tool calling. In OpenAI mode, enter an API key or set `OPENAI_API_KEY` in your environment. Try an example question or type one below the conversation. Each report can be downloaded as a PNG from its message.
+Open `http://127.0.0.1:8501`. The sidebar lets you upload a CSV, inspect its fields, and choose Ollama or OpenAI. The demo data and local `qwen3.5:4b` are selected initially unless you have set model defaults. In Ollama mode, enter the exact tag of an installed model. In OpenAI mode, enter an API key or set `OPENAI_API_KEY` in your environment. Try an example question or type one below the conversation. Each report can be downloaded as a PNG from its message.
 
-Open **预览数据** above the chat to inspect the first ten rows without asking a model. You can also ask to see the current dataset in the chat. **查看执行记录** below a tool-backed reply shows the tools that returned results or errors and offers a JSON download.
+Open **预览数据** above the chat to inspect the first ten rows without asking a model. You can also ask to see the current dataset in the chat. **查看执行记录** below an answer shows how it came about and offers a JSON download.
 
-The execution record opens to **分析旅程**, which explains the purpose, parameters, and recorded results of each tool step in Chinese. **校验结果** shows the checks and outcomes for numerical analysis when validation runs. **原始工具数据** preserves the exact tool parameters and outputs. The JSON download includes the tool calls, the journey, and any validation attempts.
+The execution record opens to **分析旅程**, which explains the purpose, parameters, and recorded results of each tool step in Chinese. **填好的表** shows the plan that the model filled in and what the checks sent back. **原始工具数据** keeps the exact parameters and outputs.
 
 While an answer is running, an animated analyst types at a workstation and the current action appears in a thought bubble. Each bubble describes the selected analysis, including its fields and parameters. Meaningful steps move into the conversation history, while the initial waiting cue disappears. Browser reduced-motion preferences disable the animations.
 
-The sidebar's **当前使用的数据表** selector lists uploaded originals and explicitly saved versions. An independent question starts from the selected table with the conversation's cleaning steps applied. Row filters from the prior question expire unless the user refers to the same records or explicitly keeps the scope. The preview shows any temporary result from the last question. A new category replaces an older temporary category filter on the same field. For supported calculations, when both scopes are meaningful and match different records, the agent shows their row counts and asks which to use. For a grouped comparison, the agent widens the scope if inherited temporary filters prevent a comparison, or if removing a temporary filter on the grouping field restores additional groups. Explicit scope requests run directly. Widening keeps the selected version, applied cleaning, and filters requested in the current question. Each tool-backed analysis shows the table, row count, and active filters used. **清除临时范围** returns to the selected table, and a new conversation clears the temporary scope. To keep a version, use **保存当前范围为数据版本** or ask **保存当前数据表** in chat. Saved row-only selections are labeled **筛选版**, while versions with cleaning steps are labeled **清洗版**. The originals and saved versions are stored locally as Parquet under `data/private/datasets/`, which is excluded from Git. The **恢复原始数据** button selects the original table. The last four exchanges provide chat context within a conversation.
+The sidebar's **当前使用的数据表** selector lists uploaded originals and explicitly saved versions. Cleaning steps stay for the whole conversation, and “恢复原始数据” in the chat undoes them. A condition such as “只看中国” counts for the question that names it, and follow-up questions keep it or ask. **清除临时范围** returns to the selected table, and a new conversation clears the temporary scope. To keep a version, use **保存当前范围为数据版本** or ask **保存当前数据表** in chat. Saved row-only selections are labeled **筛选版**, while versions with cleaning steps are labeled **清洗版**. The originals and saved versions are stored locally as Parquet under `data/private/datasets/`, which is excluded from Git. The **恢复原始数据** button selects the original table.
 
 For a saved version, open **筛选逻辑与代码** or **清洗逻辑与代码** to see the operations, parameters, row counts, replay script, Python implementations, and CSV download. Run the replay script from the project environment. It writes a separate output file.
 
@@ -65,20 +63,21 @@ Use the original demo table for each example. Clear the temporary scope after th
 | Ask in the chat | What to look for |
 | --- | --- |
 | 我可以看一下这个数据库吗？ | A preview of the active table in the chat. |
-| 只看 `town = BISHAN`，按 `town` 画 `resale_price` 的均价图。 | A temporary filtered scope, a chart, and a validation record showing how many rows matched and the independently recomputed mean. |
-| 哪些字段与 `resale_price` 的关联最强？ | Candidate review followed by separate numeric and categorical rankings, with sample sizes and a partial validation status. |
+| 画各区平均转售价的柱状图，哪个区最高？ | The average per town, a chart, and the filled-in plan under **查看执行记录**. |
+| BISHAN 有多少条，然后问：平均转售价是多少 | Two buttons, because the second question does not say which records it covers. |
+| 哪些字段与 `resale_price` 的关联最强？ | Numeric and category columns ranked separately, and a review of every candidate column. |
 
 ### Command-line interface
 
 #### Local Ollama
 
-Start Ollama and check that the model you want appears in `ollama list`. The agent defaults to `qwen3.5:4b` in Ollama mode. To choose any installed model that supports tool calling, pass its exact tag to `--model`.
+Start Ollama and check that the model you want appears in `ollama list`. The agent defaults to `qwen3.5:4b` in Ollama mode. To choose another installed model, pass its exact tag to `--model`.
 
 ```bash
 python -m src.agent --provider ollama --model qwen3.5:4b --question "Compare average resale price by town and plot the distribution of resale prices."
 ```
 
-This mode needs no OpenAI API key. It connects to `http://127.0.0.1:11434` by default. Set `OLLAMA_BASE_URL` in `.env` if your Ollama server runs at a different address. The agent requests an 8,192-token Ollama context for tool definitions, chat history, and replies. `OLLAMA_NUM_CTX` overrides it. Larger contexts use more memory. Ollama manages model storage through its own settings, including `OLLAMA_MODELS`.
+This mode needs no OpenAI API key. It connects to `http://127.0.0.1:11434` by default. Set `OLLAMA_BASE_URL` in `.env` if your Ollama server runs at a different address. The agent requests an 8,192-token Ollama context, which holds the instructions, the columns of the table, and the plan. A wide table is narrowed to the columns that fit the question. `OLLAMA_NUM_CTX` overrides it. Larger contexts use more memory. Ollama manages model storage through its own settings, including `OLLAMA_MODELS`.
 
 #### OpenAI API
 
@@ -98,38 +97,53 @@ To analyze a different CSV and choose where to save the images:
 python -m src.agent --csv path/to/sales.csv --output-dir reports/sales --question "Plot monthly total revenue."
 ```
 
-The demo CSV supports group comparisons, histograms, and scatter plots. Time trends need a date column. The interactive CLI retains the prepared data until you ask to restore the original dataset or exit. Include any other context you want the analysis to use in each question.
+The demo CSV supports group comparisons, histograms, and scatter plots. Time trends need a date column. The interactive CLI keeps the prepared data until you ask to restore the original dataset or exit. Follow-up questions work as in the browser.
 
-### Query plan (experimental)
+### How questions are read
 
-Turn on “先填表再计算（试用）” in the sidebar, or pass `--query-plan` on the command line. It is off by default.
+General questions such as “欧拉公式是什么” are answered from the model's own knowledge and marked as such.
 
-The model then fills in a fixed-format query plan instead of choosing tools: which records count, what to calculate, how to group, and the order. Code checks the plan against the question and the table, and calculates the result. The answer starts with “我的理解”, which is written from the plan itself, so a wrong reading is visible. When the plan does not pass the checks, the agent asks which reading you mean and continues from your choice. General questions such as “欧拉公式是什么” are answered from the model's own knowledge and marked as such.
+Follow-up questions work on the previous answer. After “中国人有多少”, the question “平均工资是多少” does not say whether it still means only those people, so the agent shows both ranges as buttons. Clear wording is not asked about: “他们的平均工资” and “那平均工资呢” keep the range, “所有人的平均工资” drops it, and “那日本呢” replaces the country. A range that you choose stays active until you name another one, and the answer says when it does. Buttons under an answer offer the next step, such as removing the condition or showing the full ranking.
 
-The plan covers sums, averages, counts, grouping, ordering, differences, and shares. Charts, data preparation, predictions, follow-up questions, and requests with several results still use the default workflow.
+The plan covers sums, averages, counts, grouping by one or two columns, ordering, differences between groups or periods, shares, repeat customers, unusual values, and whether two columns are related. Say “画成图” or name a chart to see any of these drawn. The form follows from the result unless you name one.
 
-To compare both workflows on the question bank with a local Ollama model:
+Real exports often lack a legend, so the agent explains and asks instead of guessing:
+
+- Short or unclear column names such as `amt` get a meaning from the model, shown as “金额（amt）”. Correct it under “查看字段”.
+- For a number code such as status 0, 1, 2, the agent asks once which one “已取消” is. You can also write “状态，0=已取消，1=已完成” as the meaning of the column.
+- Every answer says how many records were left out because a value is missing, and offers to leave out repeated rows. Missing values are never filled in.
+- “这张表有什么问题” lists every column with its content and gaps, and what to be careful about.
+- “去年” means the calendar year when the data covers it. Otherwise the agent asks which year you mean.
+
+To score the agent on the question bank with a local Ollama model:
 
 ```bash
-python -m evals.run --system planned --split dev
-python -m evals.run --system agent --split dev
+python -m evals.run --split dev
 ```
+
+Add `--bank messy` to use five large invented exports with missing values, abbreviated headers, mixed spellings, repeated rows, and GBK text. They are built on demand in `reports/evals/messy/`. Keep `--split holdout` for a final check, and do not tune the prompt on it.
 
 ### Data preparation
 
-Upload a UTF-8 CSV from any domain, including a CSV exported from a database. Use the file's actual field names or describe the scope in natural language. For example, ask “Use only rows where the market is Singapore, then compare average unit price by product category.” Text filters ignore case and surrounding whitespace. They support exact matches, exclusions, lists, and literal substring matches. Ordered comparisons use numbers or a column already converted to dates. For non-ISO dates, give the date format explicitly.
+Upload a CSV from any domain, including a CSV exported from a database. UTF-8, GBK, and UTF-16 files and comma, semicolon, or tab separators are recognized. A title line above the header, a total line at the end, and empty columns are left out. Amounts such as “￥1,200” become numbers, dates in several styles become one style, placeholders such as “N/A” or “未填写” count as missing, and spellings such as “华东区” and “华东” are merged. The sidebar lists every such change under “读表时的整理和提醒”. The file itself is not changed, and repeated rows are only reported.
 
-Tools can also profile the data, inspect common values, drop rows missing selected fields, deduplicate by selected fields or entire rows, and convert numbers, dates, or text. Failed conversions are counted, and an empty filter remains empty. The original CSV stays read-only. Execution records include preparation operations, parameters, and before-and-after row counts. Direct connections to live databases would require a separate data source adapter.
+Clean or extend the table in plain words. These requests are carried out by code, without the model:
+
+- “去掉重复的行”, “按订单编号去重”
+- “删掉没有填年龄的记录”. When several columns have gaps, the agent asks which one matters.
+- “把日期转成日期格式”
+- “新增一列 单价 = 销售额 / 数量”
+- “恢复原始数据”
+
+They can also start a longer request, such as “去掉重复的行，然后算销售额总和”. The original CSV stays read-only, and the execution record keeps every step with its row counts.
 
 ### Regression and feature importance
 
-Ask “用一棵简单的决策树预测 `RESALE_PRICE`，75% 训练、25% 测试” to evaluate a model. Choose a single shallow decision tree, linear regression, ridge regression, or random forest. The default evaluation uses a random 80/20 split. You can request a chronological split with a date field, or three-fold cross-validation. A chronological split keeps records sharing a date together and reports the actual counts and boundary. The execution record includes model parameters, features, train/test counts, MAE, median-baseline MAE, RMSE, and R². Trainable preprocessing, including imputation and categorical encoding, uses only the training subset.
+Ask “用决策树预测 `RESALE_PRICE`，留 25% 测试” to test how well the other columns predict a number. Name a decision tree, linear regression, ridge regression, or random forest, which is the default. The test uses a random 80/20 split unless you ask for 交叉验证 or 按时间切分. The answer compares the average error with always guessing the median, and says so when the prediction is not reliable. The execution record keeps the model parameters, columns, row counts, MAE, RMSE, and R². Large tables are sampled to 12,000 usable rows with a fixed seed.
 
-For an individual estimate, give the user-known inputs, for example “用决策树估价 `FLOOR_AREA_SQM` 为 90、`FLAT_TYPE` 为 `4 ROOM` 的房源，目标是 `RESALE_PRICE`”。 The estimate uses only the specified eligible columns and includes held-out error. The language model can inspect an unfamiliar CSV's schema and categories to map the question to tools. Supported estimators are defined in the project. The tools use up to 12,000 usable rows, sampled with a fixed seed for larger tables, and retain the original and sampled counts in the execution record.
+For one case, add what is known, for example “预测面积 90、户型 4 ROOM 的房子的 `RESALE_PRICE`”. The estimate uses only the given columns. The agent does not forecast future periods. It shows the development so far instead.
 
-A feature-importance request uses a separate report, with training and permutation progress shown in the browser. When asking for a chart after a field association ranking, the browser uses a scatter plot and a grouped box plot for the leading eligible fields on the same working table.
-
-Ask for the top N factors predicting a numeric column and their shares. The tool trains a random forest with three shuffled validation folds, shuffles each original factor independently, and measures the change in mean absolute error (MAE). The share divides each positive mean increase by the total across all positive factors. The chart shows the top N and groups the remaining positive shares under **Other factors**. Shares describe how this model uses the supplied data. Correlated factors can split or mask importance. Use only candidate fields available when making the prediction.
+Ask for the top N factors predicting a numeric column and their shares. The tool trains a random forest with three shuffled validation folds, shuffles each original factor independently, and measures the change in mean absolute error (MAE). The share divides each positive mean increase by the total across all positive factors. The chart shows the top N and groups the rest. Shares describe how this model uses the supplied data. Correlated factors can split or mask importance. Use only candidate fields available when making the prediction.
 
 The tool needs at least 30 working rows with valid targets. It reports validation MAE against a median baseline and counts how many folds beat the baseline. The six-row HDB demo supports descriptive relationship rankings. Use a larger CSV for predictive importance. The browser's **因素重要性怎么解读** panel shows the baseline comparison, the percentage shares, and how stable the rankings were across the folds. These scores describe predictive performance on the supplied data. Establishing causation or generalization requires additional evidence.
 
@@ -137,27 +151,17 @@ The tool needs at least 30 working rows with valid targets. It reports validatio
 
 Before ranking associations, evaluating predictions, or computing feature importance, the agent reviews candidates against the chosen target on the active table. It records how many rows have values in both fields, how many different values remain, and whether each candidate was **入选**, **跳过**, or **待确认**. Constant fields, too few usable rows, and undersized groups for categorical association are examples of reasons to skip a field. High missingness is recorded alongside the decision.
 
-Identifier-like names and exact copies of the target are held for confirmation when otherwise eligible. Predictive importance also screens for common names that suggest the field becomes available after the outcome. These signals are heuristic and only cover some kinds of leakage. In the browser, open **查看执行记录 → 候选字段审查** for the reasons and row counts. The same evidence is in the JSON download. To include one of the preceding analysis's pending fields, send a line such as ``确认纳入 `order_id` ``. The agent reruns the tool with the same target and candidate scope. For a standalone CLI question, put ``Confirm inclusion of `order_id` `` on a separate line within the full request.
-
-## Validation and recovery
-
-When validation runs, the progress bubble shows **正在校验**. Open **查看执行记录 → 校验结果** to see what the agent checked, the evidence or recomputed values, and any retry. The answer displays **校验通过**, **部分校验**, or **校验未通过**.
-
-| Check | Current coverage |
-| --- | --- |
-| Data scope | Records requested conditions separately from executed filters. Replays cleaning and compares the actual rows with the requested scope. Explicit comparisons can be matched directly. The model also reads the whole conversational request and maps category filters to existing values in the active data. The record shows the phrase and matched value. A clause that cannot be resolved is marked as partial coverage. |
-| Record requests | Counts all rows in the current scope or ranks original records by a numeric field. The execution record shows the row count or the fields and records selected. A request for text or a table suppresses chart tool calls. |
-| Group sizes | Grouped summaries show each group's statistic and the number of valid rows behind it. Those counts are independently checked and displayed from the tool output. |
-| Independent recalculation | Recomputes grouped statistics, pairwise Pearson correlations, and the median and range of distributions. Trends, field association rankings, and feature importance have partial coverage. |
-| Conclusion wording | Scans the draft for common unsupported causal or statistical significance claims. This is a wording check. Cross-checking every number stated in the answer is on the backlog. |
-
-If a check fails, the agent can retry once within the tool-call budget. Rejected charts are excluded from the answer, and the execution record keeps the findings from each attempt.
+Identifier-like names and exact copies of the target are held for confirmation when otherwise eligible. Predictive importance also screens for common names that suggest the field becomes available after the outcome. These signals are heuristic and only cover some kinds of leakage. In the browser, open **查看执行记录 → 候选字段审查** for the reasons and row counts. The same evidence is in the JSON download. To include one of them, click “把「order_id」也算进去” below the answer.
 
 ## How it works
 
-LangChain binds the analysis tools to the chat model. LangGraph routes simple browse requests straight to the preview tool. For analysis requests, the `analyst` node supplies the working schema and routes tool calls to `ToolNode`. Preparation tools update the active table in graph state before dependent calls run. The `validate` node checks numerical analysis before the reply is displayed and can route back to `analyst` for recovery. A run allows up to eight tool-call rounds. Pandas computes statistics and Matplotlib renders images.
+1. `question_shortcuts.py`, `follow_up.py`, and `table_work.py` recognize what needs no model: cleaning, references to the previous answer, and periods such as “去年”.
+2. `query_plan.py` lets the model fill in the plan, settles small slips, and checks it against the question and the table.
+3. `plan_executor.py` calculates the plan with pandas and words the result. `factor_answer.py` does this for influences and predictions.
+4. `plan_answer.py` ties the steps together, and asks back when the reading is open.
+5. `plan_charts.py` draws the result with Matplotlib.
 
-Tool modules live under `src/tools/`. `dataset.py` defines the shared data context, `inspection.py` shows rows and schema, `preprocessing.py` handles preparation, `charts.py` builds charts, `relationships.py` handles association analysis, and `importance.py` produces predictive importance reports.
+`agent.py` runs this as a small LangGraph graph with an `answer` and a `draw` node. The modules under `src/tools/` hold the data loading, preparation, and statistics.
 
 Run tests without making LLM API calls:
 
@@ -167,9 +171,8 @@ python -m pytest -q
 
 ## Backlog
 
-1. Extend independent recalculation to relationship rankings, trends, and feature importance. Expand scope checks to complex conditions such as alternatives and relative dates, and compare stated numerical claims with structured results.
-2. Replay recorded tool calls against a CSV with the matching SHA-256 hash, without calling a model, and compare the results.
-3. Add regression cases for scope selection, numerical accuracy, and conclusions that overstate the evidence.
+1. Replay a recorded plan against a CSV with the matching SHA-256 hash, without calling a model, and compare the results.
+2. Draw two groupings as grouped bars, and forecast future periods.
 
 ## Safety and reproducibility
 

@@ -31,6 +31,7 @@ class SavedTable:
     rows: int
     is_demo: bool = False
     steps: tuple[dict, ...] = ()
+    notes: tuple[str, ...] = ()  # What was changed or looked odd when the CSV was read.
 
     @property
     def filter_only(self) -> bool:
@@ -61,6 +62,7 @@ class TableStore:
         metadata = pq.read_schema(path).metadata or {}
         information = json.loads(metadata[METADATA_KEY])
         information["steps"] = tuple(information["steps"])
+        information["notes"] = tuple(information.get("notes", ()))
         entry = SavedTable(**information)
         if entry.key != path.stem:
             raise ValueError("Saved table metadata does not match its file name.")
@@ -77,7 +79,9 @@ class TableStore:
         return {key: entry for key, entry in entries.items() if entry.source_key in entries}
 
     def read(self, entry: SavedTable) -> pd.DataFrame:
-        return pq.read_table(self.path(entry.key)).to_pandas()
+        frame = pq.read_table(self.path(entry.key)).to_pandas()
+        frame.attrs = {"repeated": int(frame.duplicated().sum())}
+        return frame
 
     @staticmethod
     def deletion_versions(entry: SavedTable, entries: dict[str, SavedTable]) -> tuple[str, ...]:
@@ -137,14 +141,16 @@ class TableStore:
 
     def save_original(self, name: str, data: bytes, *, is_demo: bool = False) -> SavedTable:
         checksum = sha256(data).hexdigest()
-        key = sha256(f"original:{is_demo}:{name}:{checksum}".encode("utf-8")).hexdigest()[:24]
-        path = self.path(key)
-        if path.exists():
-            return self._metadata(path)
         frame = load_dataset(BytesIO(data))
         if frame.empty:
             raise ValueError("The CSV has no data rows.")
-        return self._save(SavedTable(key, name, key, checksum, len(frame), is_demo), frame)
+        # A file that was read with changes gets its own key, so that a copy saved before these changes existed is not reused.
+        notes = tuple(frame.attrs["notes"])
+        reading = json.dumps(notes, ensure_ascii=False) if notes else ""
+        key = sha256(f"original:{is_demo}:{name}:{checksum}{reading}".encode("utf-8")).hexdigest()[:24]
+        if self.path(key).exists():
+            return self._metadata(self.path(key))
+        return self._save(SavedTable(key, name, key, checksum, len(frame), is_demo, notes=notes), frame)
 
     def save_prepared(self, original: SavedTable, prepared: PreparedDataset) -> SavedTable:
         recipe = [(step["tool"], step["parameters"]) for step in prepared.steps]

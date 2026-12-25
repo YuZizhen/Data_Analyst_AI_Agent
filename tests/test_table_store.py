@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from src.table_store import TableStore
-from src.tools import PreparedDataset
+from src.tools.dataset import PreparedDataset
 from src.tools.preprocessing import convert_frame_column, filter_frame
 
 
@@ -33,7 +33,7 @@ def test_saved_tables_and_replay(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     exec(compile(script, "replay.py", "exec"), {})
     output = Path(f"cleaned-{saved.key[:10]}.csv")
-    assert pd.read_csv(output)["region"].tolist() == [" East "]
+    assert pd.read_csv(output)["region"].tolist() == ["East"]  # Stray spaces are removed when the table is read.
 
 
 def test_delete_checks_the_confirmed_versions_and_rolls_back_a_failed_move(tmp_path, monkeypatch):

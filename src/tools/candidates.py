@@ -4,14 +4,11 @@ import re
 from dataclasses import dataclass
 
 import pandas as pd
-from langchain.messages import HumanMessage
-from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_numeric_dtype
+from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
-from .dataset import finite_numbers
+from .dataset import date_values, finite_numbers
 
-CANDIDATE_TOOLS = {"rank_relationships", "feature_importance_report", "evaluate_prediction", "predict_value"}
 MIN_PAIRED_ROWS = 3
-CONFIRMATION = re.compile(r"^[ \t]*(?:确认纳入|confirm inclusion of)[ \t]*((?:`[^`\n]+`[ \t,，、]*)+)$", re.I | re.M)
 COLUMN_TOKENS = re.compile(r"[^\w]+|_", re.UNICODE)
 ID_NAME = re.compile(r"(?:编号|标识符|订单号|工单号|单据号|流水号|记录号|客户号|账号|序号)$")
 ID_TOKENS = {"id", "uuid", "guid", "identifier", "sku"}
@@ -33,7 +30,7 @@ REASONS = {
     "target_copy": "在两列同时有效的记录中，取值与目标完全一致，可能是目标的副本。",
     "known_after": "列名提示该字段可能在结果发生后才产生，请确认预测时能否取得。",
     "many_missing": "至少一半有目标值的记录缺少该字段，解读时留意可用样本。",
-    "manual_confirmation": "用户在本轮明确确认纳入。",
+    "manual_confirmation": "你确认过要纳入。",
     "eligible": "满足当前方法的基本样本及变化要求。",
     "uncomputable": "该字段的统计量未能计算为有限值。",
 }
@@ -49,11 +46,6 @@ class CandidateReview:
         row = next(row for row in self.evidence["fields"] if row["field"] == name)
         row["status"] = "excluded"
         row["reasons"] = ["uncomputable", *row["reasons"]]
-
-
-def confirmed_fields(messages) -> set[str]:
-    question = next((message.text for message in reversed(messages) if isinstance(message, HumanMessage)), "")
-    return {name for match in CONFIRMATION.finditer(question) for name in re.findall(r"`([^`]+)`", match[1])}
 
 
 def field_tokens(name: str) -> list[str]:
@@ -80,7 +72,7 @@ def review_candidates(
 
         series = aligned[name]
         numeric = is_numeric_dtype(series) and not is_bool_dtype(series)
-        date = is_datetime64_any_dtype(series)
+        date = date_values(series) is not None
         record["kind"] = "date" if date else "numeric" if numeric else "categorical"
         if numeric:
             series = finite_numbers(series)
@@ -130,27 +122,5 @@ def review_candidates(
     return review
 
 
-def candidates_for_tool(runtime, frame, target_column, target, candidate_columns, method) -> CandidateReview:
-    if (review := runtime.state.get("candidate_review")) is not None:
-        return review
-    return review_candidates(
-        frame, target_column, target, candidate_columns, method=method,
-        confirmed=confirmed_fields(runtime.state.get("messages", [])),
-    )
-
-
 def review_counts(review: dict) -> dict[str, int]:
     return {status: sum(row["status"] == status for row in review["fields"]) for status in STATUS_LABELS}
-
-
-def review_summary(review: dict) -> str:
-    counts = review_counts(review)
-    lines = [f"Candidate review: {counts['included']} included, {counts['excluded']} skipped, "
-             f"{counts['needs_confirmation']} pending user confirmation."]
-    for heading, status in (("Skipped", "excluded"), ("Pending confirmation (excluded from this calculation)", "needs_confirmation")):
-        fields = [f"{row['field']} ({', '.join(row['reasons'])})" for row in review["fields"] if row["status"] == status]
-        if fields:
-            lines.append(f"{heading}: {', '.join(fields[:10])}" + (f" and {len(fields) - 10} more." if len(fields) > 10 else "."))
-    if counts["needs_confirmation"]:
-        lines.append("For confirmation, the user can send: 确认纳入 `field_name` (English: Confirm inclusion of `field_name`).")
-    return "\n".join(lines)

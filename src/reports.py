@@ -43,7 +43,7 @@ def render_report(
         header.text(0.01, 0.65, title, fontsize=19, fontweight="bold", color="#102a43")
         header.text(0.01, 0.22, subtitle, fontsize=10, color="#486581")
         footer.set_axis_off()
-        footer.text(0.01, 0.15, f"Source: {source}", fontsize=9, color="#486581")
+        footer.text(0.01, 0.15, source, fontsize=9, color="#486581")
 
         axes.set_facecolor("white")
         axes.set_axisbelow(True)

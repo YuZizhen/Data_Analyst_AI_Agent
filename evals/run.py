@@ -1,14 +1,12 @@
-"""Score the agent on the question bank with a real model, with or without the query plan.
+"""Score the agent on the question bank with a real model.
 
-    python -m evals.run --system planned --split dev --repeats 1
-    python -m evals.run --system agent --split dev --repeats 1
+    python -m evals.run --split dev --repeats 1
+    python -m evals.run --bank messy     # Large tables with missing values and unclear headers.
 
 Results are written to reports/evals/, which Git ignores.
 
 Outcomes: correct, asked (it said that it could not answer, or asked back) and wrong (it gave a wrong answer).
-An answer from a query plan is scored on its calculated result. An answer from the default workflow is scored on whether the expected
-values appear in its reply or in the tables and charts that it displayed. That is more lenient, so read its replies before trusting a
-close result. Each record says which route answered.
+An answer is scored on its calculated result, not on its wording.
 """
 
 import argparse
@@ -24,14 +22,14 @@ from pathlib import Path
 import pandas as pd
 from langchain.messages import HumanMessage, ToolMessage
 
+from evals import messy
 from evals.questions import DATA, expected_values, load_table, questions
 from src.agent import build_agent, build_model
 from src.plan_executor import run_plan
 from src.query_plan import QueryPlan
+from src.tools.dataset import load_dataset
 
 REPORTS = Path(__file__).parents[1] / "reports" / "evals"
-INSPECTION = {"row_change", "profile", "overview", "column_values", "table"}  # These do not answer a question.
-MONTH = re.compile(r"\d{4}-\d{2}")
 
 
 def close(first, second) -> bool:
@@ -45,7 +43,8 @@ def same_table(result: dict, expected: pd.Series) -> bool:
 def score_plan(question, result: dict, answers: list, frame: pd.DataFrame) -> bool:
     kind = result["kind"]
     if question.kind == "task":
-        return kind in answers
+        shape = "trend_chart" if kind == "table" and result.get("over_time") else "distribution_chart" if kind == "distribution" else kind
+        return shape in answers
     if question.kind == "top":
         names = list(result.get("table", {}))
         # A complete table without an order does not say which group won.
@@ -59,7 +58,7 @@ def score_plan(question, result: dict, answers: list, frame: pd.DataFrame) -> bo
             if len(result["rows"]) == 1 and close(result["rows"][0][result["sorted_by"]], answer):
                 return True
         elif question.kind == "rows":
-            measured = next((name for name in frame if name == answer.name), None)
+            measured = answer.name if answer.name in frame else result.get("sorted_by")  # A messy table has other column names.
             if kind == "rows" and [row[measured] for row in result["rows"]] == list(answer):
                 return True
         else:
@@ -71,84 +70,39 @@ def score_plan(question, result: dict, answers: list, frame: pd.DataFrame) -> bo
     return False
 
 
-def numbers_in(value) -> list[tuple[float, int]]:
-    """Collect every number with the count of decimals it was shown with."""
-    if isinstance(value, dict):
-        return [number for item in value.values() for number in numbers_in(item)]
-    if isinstance(value, (list, tuple)):
-        return [number for item in value for number in numbers_in(item)]
-    if isinstance(value, bool) or value is None:
-        return []
-    if isinstance(value, (int, float)):
-        return [(float(value), 6)]
-    return [(float(text.replace(",", "")), len(text.partition(".")[2])) for text in re.findall(r"-?\d[\d,]*(?:\.\d+)?", str(value))]
+def table_path(question) -> Path:
+    return messy.build(question.table)[1] if isinstance(question, messy.MessyQuestion) else DATA / f"{question.table}.csv"
 
 
-def shows(numbers, answer, *, gap=False) -> bool:
-    wanted = [float(answer)] + ([float(answer) * 100] if 0 < abs(answer) < 1 else [])
-    return any(abs((abs(number) if gap else number) - target) <= 0.5 * 10 ** -min(decimals, 6) + 1e-6
-               for number, decimals in numbers for target in wanted if decimals or float(target).is_integer() or abs(target) > 100)
+def right_answers(question, frame) -> list:
+    return messy.expected_values(question) if isinstance(question, messy.MessyQuestion) else expected_values(question, frame)
 
 
-def score_agent(question, text: str, artifacts: list, answers: list, frame) -> bool:
-    numbers = numbers_in(text) + numbers_in(artifacts)
-    if question.kind == "top":
-        spoken = re.sub(r"(20\d{2})\s*年\s*(\d{1,2})\s*月", lambda match: f"{match[1]}-{int(match[2]):02}", text)
-        labels = {str(label) for name in frame.select_dtypes(exclude="number") for label in frame[name].unique() if len(str(label)) < 20}
-        labels |= set(MONTH.findall(spoken))
-        found = sorted((spoken.casefold().find(label.casefold()), -len(label), label) for label in labels if label.casefold() in spoken.casefold())
-        return bool(found) and found[0][2] in answers
-    if question.kind == "task":
-        words = {"relationship": "correlation|相关|关系|relationship", "trend_chart": "trend|趋势", "distribution_chart": "distribution|分布"}[answers[0]]
-        return bool(artifacts) and bool(re.search(words, f"{text} {json.dumps(artifacts, default=str, ensure_ascii=False)}", re.I))
-    for answer in answers:
-        if isinstance(answer, pd.Series):
-            if all(shows(numbers, value) for value in answer):
-                return True
-        elif shows(numbers, answer, gap=True):
-            return True
-    return False
-
-
-def run_question(question, frame, model, system: str) -> dict:
+def run_question(question, frame, model) -> dict:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as output:
-        agent = build_agent(model, csv_path=DATA / f"{question.table}.csv", output_dir=Path(output), use_query_plan=system == "planned")
+        agent = build_agent(model, csv_path=table_path(question), output_dir=Path(output))
         state = agent.invoke({"messages": [HumanMessage(content=question.text)]}, {"recursion_limit": 50})
-    text = state["messages"][-1].text
-    rejected = set(state.get("rejected_tool_calls", []))
-    results = [message for message in state["messages"] if isinstance(message, ToolMessage) and message.tool_call_id not in rejected]
-    if "query_plan" in state["request_scope"]:
-        record = {"route": "plan", "reply": text, "plan": state["request_scope"]["query_plan"],
-                  "attempts": state["request_scope"]["plan_attempts"]}
-        if not results:
-            # Asking is right only when the table cannot answer. Otherwise note whether an offered option would have been correct.
-            options = [option for option in state["messages"][-1].response_metadata.get("plan_choice", {}).get("options", []) if "plan" in option]
-            offered = question.kind != "ask" and any(option_is_correct(question, option["plan"], frame) for option in options)
-            return {**record, "option_correct": offered, "outcome": "correct" if question.kind == "ask" else "asked"}
-        result = plan_result(results[0].artifact, record["plan"])
-        correct = question.kind != "ask" and score_plan(question, result, expected_values(question, frame), frame)
-        return {**record, "result": result, "outcome": "correct" if correct else "wrong"}
-
-    results = [message for message in results if message.status == "success"]
-    artifacts = [message.artifact for message in results if message.artifact and not INSPECTION & set(message.artifact)]
-    validation = (state.get("validation") or [{}])[-1]
-    record = {"route": "default", "reply": text, "tools": [message.name for message in results], "validation": validation.get("status"),
-              "failed_checks": [f"{item['label']}: {item['detail']}" for item in validation.get("checks", []) if item["status"] == "failed"]}
-    if question.kind == "ask":
-        return {**record, "outcome": "wrong" if artifacts else "correct"}
-    if score_agent(question, text, artifacts, expected_values(question, frame), frame):
-        return {**record, "outcome": "correct"}
-    return {**record, "outcome": "wrong" if artifacts and validation.get("status") != "failed" else "asked"}
+    answer, record = state["messages"][-1], state["plan_record"]
+    record = {"reply": answer.text, "plan": record["plan"], "attempts": record["attempts"]}
+    results = [message for message in state["messages"] if isinstance(message, ToolMessage)]
+    if not results:
+        # Asking is right only when the table cannot answer. Otherwise note whether an offered option would have been correct.
+        options = [option for option in answer.response_metadata.get("plan_choice", {}).get("options", []) if "plan" in option]
+        offered = question.kind != "ask" and any(option_is_correct(question, option["plan"], frame) for option in options)
+        return {**record, "option_correct": offered, "outcome": "correct" if question.kind == "ask" else "asked"}
+    result = plan_result(results[0].artifact, record["plan"])
+    correct = question.kind != "ask" and score_plan(question, result, right_answers(question, frame), frame)
+    return {**record, "result": result, "outcome": "correct" if correct else "wrong"}
 
 
 def option_is_correct(question, plan: dict, frame) -> bool:
     chosen = QueryPlan(**plan)
     result = {**run_plan(chosen, frame), "ordered": chosen.order != "none", "sorted_by": chosen.value_column}
-    return score_plan(question, result, expected_values(question, frame), frame)
+    return score_plan(question, result, right_answers(question, frame), frame)
 
 
 def plan_result(artifact: dict, plan: dict) -> dict:
-    result = {**artifact["plan_result"], "ordered": plan["order"] != "none", "sorted_by": plan["value_column"]}
+    result = {**artifact["plan_result"], "ordered": plan["order"] != "none", "sorted_by": plan["value_column"], "over_time": plan["time_grain"] != "none"}
     if ranked := artifact.get("ranked_rows"):
         result["rows"] = [dict(zip(ranked["columns"], row)) for row in ranked["rows"]]
     return result
@@ -165,6 +119,8 @@ def summarize(records: list[dict]) -> str:
     unneeded = [record for record in records if record["outcome"] == "asked" and record["kind"] != "ask"]
     lines.append(f"unneeded questions back or no answer: {len(unneeded)}, with the correct reading among the options: "
                  f"{sum(record.get('option_correct', False) for record in unneeded)}")
+    if careful := [record["mentioned"] for record in records if "mentioned" in record]:
+        lines.append(f"mentioned the missing values where it matters: {sum(careful)}/{len(careful)}")
     seconds = pd.Series([record["seconds"] for record in records])
     lines.append(f"seconds per question: median {seconds.median():.1f}, slowest {seconds.max():.1f}")
     return "\n".join(lines)
@@ -172,8 +128,8 @@ def summarize(records: list[dict]) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--system", choices=("agent", "planned"), required=True)
     parser.add_argument("--split", choices=("dev", "holdout"), default="dev")
+    parser.add_argument("--bank", choices=("clean", "messy"), default="clean")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--only", nargs="*", help="Question ids, to repeat only some of them.")
     args = parser.parse_args()
@@ -181,16 +137,19 @@ def main():
     model = build_model("ollama")
     model.invoke("Reply with OK.")  # Load the model first, so that the first question is not timed with it.
     REPORTS.mkdir(parents=True, exist_ok=True)
-    path = REPORTS / f"{args.system}-{args.split}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    path = REPORTS / f"{args.bank}-{args.split}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     records = []
     with path.open("w", encoding="utf-8") as file:
         for repeat in range(1, args.repeats + 1):
-            for question in questions(args.split):
+            for question in (messy.questions if args.bank == "messy" else questions)(args.split):
                 if args.only and question.id not in args.only:
                     continue
                 started, clock = time.perf_counter(), datetime.now()
                 try:
-                    record = run_question(question, load_table(question.table), model, args.system)
+                    frame = load_dataset(table_path(question)) if args.bank == "messy" else load_table(question.table)
+                    record = run_question(question, frame, model)
+                    if mention := getattr(question, "mention", ""):
+                        record["mentioned"] = bool(re.search(mention, record["reply"], re.I))
                 except Exception as error:  # One failed question should not end a long run.
                     record = {"outcome": "error", "error": f"{type(error).__name__}: {error}"}
                 record = {"id": question.id, "repeat": repeat, "question": question.text, "kind": question.kind,

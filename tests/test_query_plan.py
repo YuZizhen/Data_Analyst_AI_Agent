@@ -1,11 +1,11 @@
 import pandas as pd
 import pytest
-from langchain_core.tools import ToolException
 
 from evals.questions import BANK, HOLDOUT, expected_values, load_table, questions
-from evals.run import numbers_in, score_plan, shows
-from src.plan_executor import run_plan
-from src.query_plan import EXAMPLES, QueryPlan, check_plan, make_plan, normalize_plan, plan_schema
+from evals.run import score_plan
+from src.plan_executor import describe_plan, run_plan
+from src.tools.dataset import AnalysisError
+from src.query_plan import EXAMPLES, QueryPlan, check_plan, make_plan, normalize_plan, plan_schema, settle_phrases
 
 
 def where(phrase, column, operator, *values):
@@ -33,7 +33,7 @@ CORRECT_PLANS = {
     "q019": {**SALES, "compute": "share", "group_by": "产品"},
     "q024": {**STAFF, "filters": [where("outside Engineering", "department", "not_equals", "engineering")]},
     "q029": {"filters": [where("hired in 2021", "hire_date", "in_period", "2021")]},
-    "q034": {"task": "relationship"},
+    "q034": {"task": "relationship", "group_by": "years_of_service", "value_column": "salary"},
     "q044": {"method": "mean", "value_column": "分数", "filters": [where("2023 年第四季度", "考试日期", "in_period", "2023-Q4")]},
     "q056": {"method": "mean", "value_column": "minutes", "filters": [where("North or South zone", "zone", "in", "North", "South")]},
 }
@@ -166,7 +166,7 @@ def test_schema_only_allows_existing_columns():
 
 def test_empty_selection_is_an_error_and_ties_are_kept():
     frame = pd.DataFrame({"g": ["a", "b", "c"], "v": [1, 1, 5]})
-    with pytest.raises(ToolException):
+    with pytest.raises(AnalysisError):
         run_plan(plan(method="mean", value_column="v", filters=[where("v above 9", "v", "greater_than", "9")]), frame)
     lowest = plan(method="sum", value_column="v", group_by="g", order="lowest_first", limit=1)
     assert run_plan(lowest, frame)["table"] == {"a": 1, "b": 1}
@@ -183,8 +183,56 @@ def test_question_bank_is_complete_and_the_splits_do_not_overlap():
             assert all(pd.notna(answer).all() if isinstance(answer, pd.Series) else pd.notna(answer) for answer in answers)
 
 
-def test_reply_numbers_match_at_their_shown_precision():
-    assert shows(numbers_in("平均 525.53"), 525.5278)
-    assert shows(numbers_in("占 41.4%"), 0.41387)
-    assert not shows(numbers_in("占 42.4%"), 0.41387)
-    assert shows(numbers_in("总计 18,919"), 18919)
+
+@pytest.mark.parametrize("phrase, operator, values, expected", [
+    ("2022 年", "equals", ["2022"], [("in_period", ["2022"])]),
+    ("2021 年", "in_period", ["2021-01-01", "2021-12-31"], [("in_period", ["2021"])]),
+    ("第一季度", "in_period", ["2021-01", "2021-03"], [("in_period", ["2021-Q1"])]),
+    ("二月到五月", "in_period", ["2021-02", "2021-05"], [("at_least", ["2021-02-01"]), ("less_than", ["2021-06-01"])]),
+    ("二月和五月", "in_period", ["2021-02", "2021-05"], [("in_period", ["2021-02", "2021-05"])]),
+    ("between February and May", "in_period", ["2021-02", "2021-05"], [("at_least", ["2021-02-01"]), ("less_than", ["2021-06-01"])]),
+    ("一月和三月", "in_period", ["2021-01", "2021-03"], [("in_period", ["2021-01", "2021-03"])]),
+    ("2021-03-04", "equals", ["2021-03-04"], [("equals", ["2021-03-04"])]),
+])
+def test_period_is_read_the_same_in_every_spelling(phrase, operator, values, expected):
+    chosen = normalize_plan(plan(filters=[where(phrase, "hire_date", operator, *values)]), load_table("staff"))
+    assert [(item.operator, item.values) for item in chosen.filters] == expected
+
+
+def test_grouping_by_a_single_filtered_label_is_a_plain_number():
+    chosen = normalize_plan(plan(**STAFF, group_by="city", filters=[where("Oslo", "city", "equals", "Oslo")]), load_table("staff"))
+    assert chosen.group_by is None
+
+
+def settled(question, frame, **fields):
+    chosen = normalize_plan(plan(**fields), frame)
+    settle_phrases(chosen, question, frame)
+    return chosen, check_plan(chosen, question, frame)
+
+
+def test_the_usual_status_names_the_records_and_a_rare_one_is_a_condition():
+    frame = pd.DataFrame({"zone": list("AABB"), "status": ["delivered", "delivered", "delivered", "returned"]})
+    chosen, problems = settled("Number of deliveries per zone", frame, group_by="zone", filters=[where("deliveries", "status", "equals", "delivered")])
+    assert not chosen.filters and not problems
+    chosen, _ = settled("Number of returns per zone", frame, group_by="zone", filters=[where("returns", "status", "equals", "returned")])
+    assert chosen.filters
+
+
+def test_a_month_without_a_year_is_looked_up_in_the_table():
+    frame = pd.DataFrame({"day": ["2023-11-03", "2023-12-05", "2024-03-01"], "score": [1, 2, 3], "team": ["a", "b", "b"]})
+    score = {"method": "mean", "value_column": "score"}
+    chosen, problems = settled("十一月的平均 score", frame, **score, filters=[where("十一月", "day", "in_period", "2024-11")])
+    assert chosen.filters[0].values == ["2023-11"] and not problems
+    chosen, _ = settled("2024 年十一月的平均 score", frame, **score, filters=[where("2024 年十一月", "day", "in_period", "2024-11")])
+    assert chosen.filters[0].values == ["2024-11"]
+    chosen, problems = settled("2023 年第四季度的平均 score", frame, **score, group_by="team", time_grain="quarter", filters=[where("2023 年第四季度", "day", "in_period", "2023-Q4")])
+    assert (chosen.group_by, chosen.time_grain) == (None, "none") and not problems
+
+
+def test_share_of_a_label_within_every_group():
+    frame = load_table("sales")
+    chosen = normalize_plan(plan(compute="share", group_by="地区", parts=part("渠道", "线上")), frame)
+    assert not check_plan(chosen, "各地区的线上记录占比是多少", frame)
+    result, east = run_plan(chosen, frame), frame[frame["地区"] == "华东"]
+    assert result["percent"] and result["table"]["华东"] == pytest.approx((east["渠道"] == "线上").mean())
+    assert "算出每组里「线上」占记录数的百分比" in describe_plan(chosen, True)

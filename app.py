@@ -19,29 +19,29 @@ from src.agent import (
     build_analysis_graph,
     build_model,
     default_model_name,
-    messages_for_model,
     model_error_message,
     tool_artifacts,
     tool_trace,
 )
 from src import table_store
+from src.column_meanings import remember_meanings
 from src.plan_answer import PLAN_TOOL
+from src.query_plan import QueryPlan
 from src.table_store import SavedTable, TableStore
-from src.tools import DATA_PATH, DEFAULT_PREVIEW_ROWS, AnalysisContext, PreparedDataset
+from src.tools.dataset import DATA_PATH, AnalysisContext, PreparedDataset
+from src.tools.preprocessing import missing_mask
 from src.tools.candidates import REASONS, STATUS_LABELS, review_counts
 from src.web_journey import describe_journey
 from src.web_progress import (
-    Activity, activity_for_update, activity_html, describe_call, update_candidate_activity,
-    update_prediction_activity, update_validation_activity,
+    Activity, activity_html, describe_call, update_candidate_activity, update_plan_activity, update_prediction_activity,
 )
 
 DEMO_QUESTIONS = {
-    "比较各区转售价": "生成各区平均转售价的柱状图，并指出哪个区最高。",
-    "查看转售价分布": "生成转售价分布直方图，并给出中位数和范围。",
-    "分析面积与价格": "画一张房屋面积与转售价的散点图，并解释相关性。",
+    "比较各区转售价": "画各区平均转售价的柱状图，哪个区最高？",
+    "查看转售价分布": "画转售价的分布直方图。",
+    "分析面积与价格": "画房屋面积与转售价的散点图。",
 }
-CONTEXT_TURNS = 4
-VALIDATION_STATUSES = {"passed": "通过", "limited": "部分覆盖", "failed": "未通过"}
+DEFAULT_PREVIEW_ROWS = 10
 SAVE_TABLE_TARGET = r"(?:(?:当前|这个|这份|筛选后(?:的)?|清洗后(?:的)?)\s*)*(?:数据(?:表)?|范围|结果表|筛选结果|清洗结果|筛选版|清洗版)"
 SAVE_TABLE_VERSION = r"\s*(?:为|成)\s*(?:一个)?(?:新(?:的)?(?:版本|数据表|表)|筛选版|清洗版)"
 SAVE_TABLE_REQUEST = re.compile(
@@ -51,6 +51,10 @@ SAVE_TABLE_REQUEST = re.compile(
     re.IGNORECASE,
 )
 SAVE_TABLE_SUFFIX = re.compile(r"[,，。；;]\s*(?:并且?|然后|再)?\s*|(?:\s+and\s+(?:then\s+)?|并且?|然后|再)", re.IGNORECASE)
+
+
+TASK_NAMES = {"aggregate": "统计", "list_rows": "列出记录", "distribution_chart": "看分布", "relationship": "看两列的关系", "factors": "看哪些列有影响", "prediction": "预测"}
+METHOD_NAMES = {"sum": "总和", "mean": "平均值", "median": "中位数", "min": "最小值", "max": "最大值", "std": "标准差", "count": "数记录", "count_distinct": "数不同的值"}
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,13 @@ def save_working_table(store: TableStore, dataset: Dataset, prepared: PreparedDa
     return saved
 
 
+def follow_up_note() -> str:
+    turns = st.session_state.turns
+    if turns and turns[-1].messages and turns[-1].messages[-1].response_metadata.get("plan_context", {}).get("kept"):
+        return "后面的问题会继续用这个范围，直到你说看全部或换了条件。"
+    return "下一个问题没说清范围时，会先问你。"
+
+
 def split_save_request(question: str) -> tuple[str, bool]:
     text = question.strip().rstrip("。.!！?？").rstrip()
     if SAVE_TABLE_REQUEST.fullmatch(text):
@@ -186,7 +197,7 @@ def split_save_request(question: str) -> tuple[str, bool]:
 
 def analyze(
     question: str, dataset: Dataset, store: TableStore, provider: str, model_name: str, api_key: str,
-    show_activity: Callable[[list[Activity]], None], use_query_plan: bool = False,
+    show_activity: Callable[[list[Activity]], None],
 ) -> Turn:
     activity: list[Activity] = []
     analysis_question, save_requested = split_save_request(question)
@@ -206,41 +217,31 @@ def analyze(
         show_activity([Activity("正在查看问题和数据字段")])
         model_name = model_name.strip() or default_model_name(provider)
         model = build_model(provider, model_name, api_key=api_key.strip())
-        recent = [turn for turn in st.session_state.turns if turn.messages][-CONTEXT_TURNS:]
-        history = [
-            message for turn in recent
-            for message in messages_for_model(turn.messages, (turn.trace or {}).get("rejected_tool_calls", []))
-        ]
+        # The last answer holds everything that a follow-up question needs.
+        history = next((turn.messages[-1:] for turn in reversed(st.session_state.turns) if turn.messages), [])
         with TemporaryDirectory(prefix="analyst-") as directory:
             context = AnalysisContext(dataset.source_frame, dataset.original.name, Path(directory).resolve())
-            # Saving a version needs the filter steps that only the default workflow is asked to keep.
-            graph = build_analysis_graph(model, context, use_query_plan=use_query_plan and not save_requested)
+            graph = build_analysis_graph(model, context)
             selected = PreparedDataset(dataset.frame, dataset.selected.steps) if dataset.selected.steps else None
             inputs = {"messages": [*history, HumanMessage(content=analysis_question)], "prepared": prepared_before,
                       "selected_version": selected}
             result = inputs
-            for mode, event in graph.stream(inputs, stream_mode=["updates", "values", "custom"]):
+            for mode, event in graph.stream(inputs, stream_mode=["values", "custom"]):
                 if mode == "values":
                     result = event
-                elif mode == "custom":
-                    if (update_candidate_activity(activity, event) or update_prediction_activity(activity, event)
-                            or update_validation_activity(activity, event)):
-                        show_activity(activity)
-                else:
-                    for step in activity_for_update(event):
-                        if step not in activity:
-                            activity.append(step)
-                            show_activity(activity)
+                elif (update_plan_activity(activity, event) or update_candidate_activity(activity, event)
+                      or update_prediction_activity(activity, event)):
+                    show_activity(activity)
+            activity = [step for step in activity if step.source != PLAN_TOOL]
             messages = result["messages"][len(history):]
             reports = []
-            rejected = result.get("rejected_tool_calls", [])
-            for artifact in tool_artifacts(messages, rejected):
+            for artifact in tool_artifacts(messages):
                 if "path" in artifact:
                     path = Path(artifact["path"])
                     reports.append(Report(artifact["title"], path.name, path.read_bytes(), artifact.get("feature_importance")))
-        steps = tool_trace(messages, rejected)
+        steps = tool_trace(messages)
         prepared_after = result.get("prepared")
-        input_table = result.get("input_working_table")
+        input_table = result.get("input_table")
         input_frame = input_table.frame if input_table is not None else dataset.source_frame
         input_label = dataset.selected.label
         if input_table is not None and input_table.steps != dataset.selected.steps:
@@ -250,34 +251,27 @@ def analyze(
         after_steps = list(prepared_after.steps) if prepared_after is not None else []
         temporary = after_steps != list(dataset.selected.steps)
         saved = None
-        if result.get("pending_scope_choice") and save_requested:
-            answer = messages[-1]
-            messages[-1] = answer.model_copy(update={"response_metadata": {**answer.response_metadata, "save_requested": True}})
-        if result["request_scope"].get("scope_choice") and history and isinstance(history[-1], AIMessage):
+        pending = "plan_choice" in messages[-1].response_metadata
+        if save_requested and pending:
+            messages[-1] = messages[-1].model_copy(update={"response_metadata": {**messages[-1].response_metadata, "save_requested": True}})
+        if result.get("resumed") and history:
             save_requested = save_requested or history[-1].response_metadata.get("save_requested", False)
-        if save_requested and not result.get("pending_scope_choice"):
-            validation = result.get("validation", [])
-            latest_tools = {step["tool"]: step["status"] for step in steps
-                            if not (step.get("deferred") or step.get("repeated"))}
-            ready = bool(steps) and "error" not in latest_tools.values() and (
-                not validation or (validation[-1]["status"] != "failed"
-                                   and not any(check.get("missing_deliverable") for check in validation[-1]["checks"]))
-            ) and not result["request_scope"]["unresolved"]
-            if ready and temporary and prepared_after is not None:
+        if save_requested and not pending:
+            if temporary and prepared_after is not None and not prepared_after.frame.empty:
                 saved = save_working_table(store, dataset, prepared_after, provider)
                 status = f"已保存「{saved.label}」。" if chinese else f"Saved {saved.label}."
             else:
                 status = "本轮没有可保存的新版本。" if chinese else "This analysis did not produce a new version to save."
-            messages[-1] = AIMessage(content=f"{messages[-1].text}\n\n{status}", id=messages[-1].id)
+            messages[-1] = messages[-1].model_copy(update={"content": f"{messages[-1].text}\n\n{status}"})
         if saved is None:
             if temporary:
                 st.session_state.working_table = prepared_after
             else:
                 st.session_state.pop("working_table", None)
         trace = None
-        if steps or result.get("validation"):
+        if steps:
             scopes = [
-                item["analysis_scope"] for item in tool_artifacts(messages, rejected)
+                item["analysis_scope"] for item in tool_artifacts(messages)
                 if "analysis_scope" in item
             ]
             if not scopes and after_steps != before_steps:
@@ -293,7 +287,7 @@ def analyze(
                 if item not in analysis_ranges:
                     analysis_ranges.append(item)
             trace = {
-                "version": 1,
+                "version": 2,
                 "dataset": {
                     "name": dataset.original.name,
                     "sha256": dataset.original.checksum,
@@ -303,14 +297,10 @@ def analyze(
                 "question": question,
                 "model": {"provider": provider, "name": model_name},
                 "input_table": {"label": input_label, "rows": len(input_frame), "columns": len(input_frame.columns)},
-                "request_scope": result["request_scope"],
+                "query_plan": result["plan_record"],
                 "analysis_ranges": analysis_ranges,
                 "steps": steps,
             }
-            if validation := result.get("validation"):
-                trace["validation"] = validation
-            if rejected:
-                trace["rejected_tool_calls"] = rejected
             if evidence := [report.evidence for report in reports if report.evidence is not None]:
                 trace["feature_importance"] = evidence
             if before_steps or after_steps or temporary:
@@ -333,6 +323,29 @@ def analyze(
         return Turn(question, error=f"无法启动分析。{error}", activity=activity)
     except (OSError, pa.ArrowException):
         return Turn(question, error="无法保存数据表或读取报告。请检查本地工作区。", activity=activity)
+
+
+def show_reading_notes(original: SavedTable) -> None:
+    """Say what was changed when the CSV was read, so that nothing is settled behind the user's back."""
+    if original.notes:
+        with st.expander(f"读表时的整理和提醒 · {len(original.notes)} 条"):
+            for note in original.notes:
+                st.text(f"• {note}")
+
+
+def show_columns(frame: pd.DataFrame) -> None:
+    """List the columns with the meaning that the agent uses for unclear names, and let the user correct it."""
+    meanings = frame.attrs.get("meanings", {})
+    table = pd.DataFrame({
+        "字段": list(frame.columns), "意思": [meanings.get(name, {}).get("zh", "") for name in frame],
+        "空缺": [int(missing_mask(values).sum()) for _, values in frame.items()], "类型": [str(dtype) for dtype in frame.dtypes],
+    })
+    edited = st.data_editor(table, hide_index=True, width="stretch", disabled=["字段", "空缺", "类型"], key="-".join(["columns", *map(str, frame.columns), *table["意思"]]))
+    st.caption("列名看不懂时，可以在“意思”里改成你的说法。如果一列是数字代码，写成“状态，0=已取消，1=已完成”，回答时就不用再问你。之后的回答都会按这里来理解。")
+    changed = {name: meaning.strip() for name, meaning, before in zip(table["字段"], edited["意思"].fillna(""), table["意思"]) if meaning.strip() != before}
+    if changed:
+        kept = {name: value for name, value in meanings.items() if name not in changed}
+        remember_meanings(frame, kept | {name: {"zh": meaning, "en": meaning} for name, meaning in changed.items() if meaning})
 
 
 def show_preview(frame: pd.DataFrame, total_rows: int):
@@ -385,16 +398,14 @@ def show_importance_evidence(evidence: dict):
         st.caption("占比的分母是逐列打乱后所有正向的误差增量之和。")
 
 
-def show_candidate_review(review: dict, *, rejected: bool):
+def show_candidate_review(review: dict):
     with st.container(border=True):
-        method = {"rank_relationships": "关联排名", "feature_importance_report": "因素重要性",
+        method = {"rank_relationships": "关联排名", "feature_importance": "因素重要性",
                   "evaluate_prediction": "预测评估", "predict_value": "单条估算"}[review["method"]]
         st.text(f"{method} · 目标字段 {review['target']}")
         counts = review_counts(review)
         status = f"入选 {counts['included']} · 跳过 {counts['excluded']} · 待确认 {counts['needs_confirmation']}"
         st.caption(f"{review['target_rows']:,} 行有有效目标值 · {status}")
-        if rejected:
-            st.caption("这次计算的结果已被校验节点排除。")
         if review["fields"]:
             kinds = {"numeric": "数值", "categorical": "分类", "date": "日期", "": "—"}
             st.dataframe([
@@ -406,153 +417,116 @@ def show_candidate_review(review: dict, *, rejected: bool):
         else:
             st.caption("当前请求没有可审查的候选字段。")
         if counts["needs_confirmation"]:
-            first = next(row["field"] for row in review["fields"] if row["status"] == "needs_confirmation")
-            st.caption("待确认字段已暂缓纳入。确认其适合本次分析后，可以在聊天框发送下面的指令，重跑上一轮分析。")
-            st.code(f"确认纳入 `{first}`", language=None)
+            st.caption("待确认的字段先没有算进去。如果它适合这次分析，点回答下面的按钮就会算进去再来一次。")
+
+
+def show_query_plan(record: dict):
+    """Show the form that the model filled in, and what the checks found."""
+    if plan := record["plan"]:
+        plan = QueryPlan(**plan)
+        conditions = [describe_call("filter_rows", {"column_name": item.column, "operator": item.operator, "value": item.values or None}).details[0]
+                      for item in [*plan.scope, *plan.filters]]
+        rows = {
+            "要算什么": plan.understanding, "任务": TASK_NAMES.get(plan.task, plan.task), "条件": "\n".join(conditions), "分组": " × ".join(filter(None, [plan.group_by, plan.split_by])),
+            "统计方法": METHOD_NAMES[plan.method] if plan.task == "aggregate" else "", "统计哪一列": plan.value_column or "", "对比": "、".join(part.value for part in plan.parts),
+            "排序": {"highest_first": "从高到低", "lowest_first": "从低到高"}.get(plan.order, ""), "取前几个": str(plan.limit or ""),
+        }
+        st.dataframe([{"项目": name, "填写": value} for name, value in rows.items() if value], hide_index=True, width="stretch")
+    rejected = [attempt["problems"] for attempt in record["attempts"] if attempt["problems"]]
+    if rejected:
+        st.caption(f"检查退回过 {len(rejected)} 次，原因如下。")
+        for problem in rejected[0]:
+            st.text(f"• {problem}")
+    elif record["plan"]:
+        st.caption("检查通过。列名、取值和条件都能在表里或你的原话里找到。")
 
 
 def show_execution_record(turn: Turn, trace: dict):
     journey = describe_journey(trace["steps"])
-    validation = trace.get("validation", [])
-    reviews = [(review, step.get("rejected_by_validation", False)) for step in trace["steps"]
-               if (review := step.get("evidence", {}).get("candidate_review"))]
+    reviews = [review for step in trace["steps"] if (review := step.get("evidence", {}).get("candidate_review"))]
     with st.expander("查看执行记录"):
         labels = ["分析旅程"]
+        if trace["query_plan"]["plan"]:
+            labels.append("填好的表")
         if reviews:
             labels.append("候选字段审查")
-        if validation:
-            labels.append("校验结果")
         labels.append("原始工具数据")
         tabs = dict(zip(labels, st.tabs(labels)))
         with tabs["分析旅程"]:
             st.markdown("**本轮问题**")
             st.text(trace["question"])
-            input_table = trace.get("input_table")
-            if input_table:
-                st.text(f"起始数据 · {input_table['label']} · {input_table['columns']:,} 列")
-            else:
-                st.text(f"数据来源 · {trace['dataset']['name']}")
+            input_table = trace["input_table"]
+            st.text(f"起始数据 · {input_table['label']} · {input_table['columns']:,} 列")
             if working := trace.get("working_data"):
                 st.caption(f"本轮结束时的工作表有 {working['rows_after']:,} 行。")
                 if working.get("temporary"):
                     st.caption("本轮使用临时分析范围，未创建数据版本。")
                 if saved := working.get("saved_version"):
                     st.caption(f"已保存 {saved}。")
-            if replaced := trace.get("request_scope", {}).get("replaced_conditions"):
-                st.caption("本轮移除或替换的临时筛选")
-                for condition in replaced:
-                    st.text(describe_call("filter_rows", condition).details[0])
-            if confirmed := trace.get("request_scope", {}).get("clarified_question"):
-                st.caption("确认范围前的问题")
-                st.text(confirmed)
             for number, step in enumerate(journey, start=1):
                 with st.container(border=True):
                     st.markdown(f"**{number}. {step['action']}**")
-                    round_label = f"第 {step['round']} 轮 · " if step["round"] is not None else ""
-                    st.caption(f"{round_label}{step['status']}")
-                    rejected = trace["steps"][number - 1].get("rejected_by_validation")
-                    if rejected:
-                        st.caption("校验未通过，结果已排除。")
                     if step["purpose"]:
                         st.text(f"用途 · {step['purpose']}")
                     for detail in step["method"]:
                         st.text(f"做法 · {detail}")
                     for note in step["outcome"]:
                         st.text(note)
-                    if not rejected:
-                        for table in step["tables"]:
-                            st.caption(table["title"])
-                            st.dataframe(table["rows"], hide_index=True, width="stretch")
+                    for table in step["tables"]:
+                        st.caption(table["title"])
+                        st.dataframe(table["rows"], hide_index=True, width="stretch")
+        if "填好的表" in tabs:
+            with tabs["填好的表"]:
+                show_query_plan(trace["query_plan"])
         if reviews:
             with tabs["候选字段审查"]:
-                for review, rejected in reviews:
-                    show_candidate_review(review, rejected=rejected)
-        if validation:
-            with tabs["校验结果"]:
-                for attempt in validation:
-                    with st.container(border=True):
-                        status = VALIDATION_STATUSES[attempt["status"]]
-                        st.markdown(f"**第 {attempt['attempt']} 次校验 · {status}**")
-                        for item in attempt["checks"]:
-                            tool = describe_call(item["tool"], {}) if item["tool"] else None
-                            method = f"{tool.label} · " if tool else ""
-                            st.text(f"{method}{item['label']} · {VALIDATION_STATUSES[item['status']]}")
-                            st.caption(item["detail"])
-                            if scope := item.get("scope_comparison"):
-                                for label, key, empty in (
-                                    ("请求的筛选", "requested", "本轮未识别到可核对的新增条件"),
-                                    ("实际生效的筛选", "actual", "无"),
-                                ):
-                                    rules = [
-                                        describe_call("filter_rows", condition).details[0]
-                                        + (f"（匹配原话「{condition['phrase']}」）" if condition.get("source") == "model_label_match" else "")
-                                        for condition in scope[key]
-                                    ]
-                                    st.text(f"{label}\n" + ("\n".join(f"• {rule}" for rule in rules) or empty))
-                        if attempt["retrying"]:
-                            st.caption("已根据这次校验的发现发起重试。")
+                for review in reviews:
+                    show_candidate_review(review)
         with tabs["原始工具数据"]:
             for number, step in enumerate(trace["steps"], start=1):
-                st.text(f"{number}. {step['tool']} · {journey[number - 1]['status']}")
+                st.text(f"{number}. {step['tool']}")
                 st.json(step["parameters"], expanded=False)
                 st.code(step["result"], language=None, wrap_lines=True)
         st.download_button(
-            "下载执行记录 JSON", json.dumps({**trace, "journey": journey}, ensure_ascii=False, indent=2),
+            "下载执行记录 JSON", json.dumps({**trace, "journey": journey}, ensure_ascii=False, indent=2, default=str),
             "analysis-trace.json", mime="application/json",
-            key=f"trace-{turn.messages[0].id}", on_click="ignore",
+            key=f"trace-{turn.messages[-1].id}", on_click="ignore",
         )
 
 
-def show_turn(turn: Turn):
+def show_choices(message: AIMessage) -> str | None:
+    """Offer the options of a question back, or the next steps after an answer. Return the one that was clicked."""
+    picked = None
+    if choice := message.response_metadata.get("plan_choice"):
+        for number, option in enumerate(choice["options"], 1):
+            if st.button(option["label"], key=f"plan-choice-{message.id}-{number}", width="stretch"):
+                picked = option["label"]
+        if choice["options"]:
+            st.caption("都不合适的话，可以在下方直接打字说明。")
+    if steps := message.response_metadata.get("plan_next"):
+        with st.container(horizontal=True, key="next_steps"):
+            for number, step in enumerate(steps, 1):
+                if st.button(step["label"], key=f"plan-next-{message.id}-{number}", icon=":material/arrow_forward:"):
+                    picked = step["label"]
+    return picked
+
+
+def show_turn(turn: Turn, *, offer_choices: bool = False) -> str | None:
     with st.chat_message("user", avatar=":material/person:"):
         st.text(turn.question)
     with st.chat_message("assistant", avatar=":material/analytics:"):
-        activity = getattr(turn, "activity", [])
-        if activity:
-            st.html(activity_html(activity, running=False))
+        if turn.activity:
+            st.html(activity_html(turn.activity, running=False))
         if turn.error:
             st.error(turn.error)
-            return
-        trace = getattr(turn, "trace", None)
-        if trace:
-            request_scope = trace.get("request_scope", {})
-            if expanded := request_scope.get("expanded_for_comparison"):
-                st.caption(f"本题要比较「{expanded['column']}」。已放宽上轮临时筛选，可比较的分组从 "
-                           f"{expanded['kept_groups']:,} 个增至 {expanded['wide_groups']:,} 个。")
-            elif request_scope.get("expired_filters"):
-                st.caption("本轮已结束上轮的临时筛选。")
-            for scope in trace.get("analysis_ranges", []):
-                st.caption(f"本轮数据 · {scope['table']} · 使用范围 {scope['rows']:,} 行")
-                if filters := scope_filter_text(scope["filters"]):
-                    st.caption(filters)
-        st.markdown(turn.messages[-1].text.strip() or "模型没有返回可显示的回复。")
-        if trace and any(step["tool"] == PLAN_TOOL and step["status"] == "success" for step in trace["steps"]):
-            st.caption("数字由代码计算。请看「我的理解」是不是你的意思，每个条件对应的原话在执行记录里。")
-        if trace and (validation := trace.get("validation")):
-            last = validation[-1]["status"]
-            label, render = {
-                "passed": ("校验通过", st.success),
-                "limited": ("部分校验 · 查看已核对的内容和复算范围", st.warning),
-                "failed": ("校验未通过", st.error),
-            }[last]
-            retry_note = " · 已重试一次" if len(validation) > 1 else ""
-            render(f"{label}{retry_note}")
-            if last == "passed":
-                if trace["request_scope"].get("required_operations"):
-                    st.caption("已逐项核对本轮计划的输出及其数据范围。")
-                else:
-                    st.caption("已核对可识别的筛选范围、受支持的统计量和常见结论措辞。")
-            elif last == "limited" and any(check.get("scope_comparison", {}).get("status") == "limited"
-                                          for check in validation[-1]["checks"]):
-                st.caption("筛选范围只核对了一部分。打开「校验结果」查看哪些条件尚待确认。")
-        shown_previews = set()
-        for artifact in tool_artifacts(turn.messages, (trace or {}).get("rejected_tool_calls", [])):
-            if "table" in artifact:
-                preview = json.dumps([artifact["total_rows"], artifact["table"]], ensure_ascii=False)
-                if preview not in shown_previews:
-                    shown_previews.add(preview)
-                    show_preview(pd.DataFrame(**artifact["table"]), artifact["total_rows"])
-            if groups := artifact.get("group_summary"):
+            return None
+        answer = turn.messages[-1]
+        choice = answer.response_metadata.get("plan_choice") if offer_choices else None
+        # The buttons below show the options, so the numbered list would repeat them.
+        st.markdown(choice["text"] if choice else answer.text.strip() or "模型没有返回可显示的回复。")
+        for artifact in tool_artifacts(turn.messages):
+            groups = artifact.get("group_summary")
+            if groups and len(groups["groups"]) > 1:  # The answer already names a single group.
                 st.dataframe(pd.DataFrame(groups["groups"]).rename(columns={
                     "group": "分组", "value": "统计值", "valid_rows": "参与统计的有效行数",
                 }), hide_index=True, width="stretch")
@@ -562,15 +536,16 @@ def show_turn(turn: Turn):
             with st.container(border=True):
                 with st.container(key=f"report-image-{Path(report.filename).stem}"):
                     st.image(report.image, caption=report.title, width="stretch")
-                evidence = getattr(report, "evidence", None)
-                if evidence:
-                    show_importance_evidence(evidence)
+                if report.evidence:
+                    show_importance_evidence(report.evidence)
                 st.download_button(
                     "下载 PNG", report.image, report.filename, mime="image/png",
                     key=report.filename, on_click="ignore",
                 )
-        if trace:
-            show_execution_record(turn, trace)
+        picked = show_choices(answer) if offer_choices else None
+        if turn.trace:
+            show_execution_record(turn, turn.trace)
+        return picked
 
 
 def main():
@@ -586,9 +561,9 @@ def main():
             st.error("无法读取本地数据表。请检查工作区中的数据文件。")
             st.stop()
         st.caption(f"{len(dataset.frame):,} 行 · {len(dataset.frame.columns):,} 列")
+        show_reading_notes(dataset.original)
         with st.expander("查看字段"):
-            for column, dtype in dataset.frame.dtypes.items():
-                st.text(f"{column} · {dtype}")
+            show_columns(dataset.source_frame)
 
         st.divider()
         st.subheader("分析模型", anchor=False)
@@ -605,11 +580,6 @@ def main():
                 help="留空时读取项目环境中的 OPENAI_API_KEY。",
             )
             st.caption("问题、字段信息和工具结果会发送给 OpenAI。")
-
-        use_query_plan = st.toggle(
-            "先填表再计算（试用）", key="use_query_plan",
-            help="让模型先把问题填成查询计划，检查通过后由代码计算。适用于求和、平均、计数、分组、排序、差值和占比，其他问题仍用原来的流程。",
-        )
 
         scope = (dataset.selected.key, provider)
         if st.session_state.get("scope") != scope:
@@ -629,7 +599,7 @@ def main():
                                   if step["tool"] == "filter_rows"]
                 if filters := scope_filter_text(active_filters):
                     st.caption(filters)
-                    st.caption("新问题默认不沿用这些筛选。")
+                    st.caption(follow_up_note())
             if prepared is not None and st.button("保存当前范围为数据版本", width="stretch"):
                 try:
                     save_working_table(store, dataset, prepared, provider)
@@ -662,29 +632,15 @@ def main():
             st.markdown("选择一个示例，或在下方输入自己的问题。")
             prompts = DEMO_QUESTIONS if dataset.selected.is_demo and not dataset.selected.steps else {
                 "查看数据行": "我可以看一下这份数据吗？",
-                "检查数据质量": "请检查这份数据的字段类型、缺失值和不同取值数。",
+                "看看这张表的情况": "这张表有什么问题？",
             }
             for area, (label, question) in zip(st.columns(len(prompts)), prompts.items()):
                 if area.button(label, width="stretch"):
                     example = question
 
     for turn in st.session_state.turns:
-        show_turn(turn)
-
-    if st.session_state.turns:
-        latest = st.session_state.turns[-1].messages
-        if latest and isinstance(latest[-1], AIMessage):
-            pending = latest[-1].response_metadata.get("scope_choice")
-            if pending and pending["steps"] == list(prepared.steps if prepared is not None else ()):
-                choices = ("沿用刚才的筛选", "按所选表的全部范围")
-                for area, label in zip(st.columns(len(choices)), choices):
-                    if area.button(label, width="stretch"):
-                        example = label
-
-            if (choice := latest[-1].response_metadata.get("plan_choice")) and use_query_plan and choice["options"]:
-                for number, option in enumerate(choice["options"], 1):
-                    if st.button(option["label"], key=f"plan-choice-{latest[-1].id}-{number}", width="stretch"):
-                        example = option["label"]
+        latest_turn = turn is st.session_state.turns[-1]
+        example = show_turn(turn, offer_choices=latest_turn) or example
 
     question = st.chat_input("输入你的分析问题…") or example
     if question and question.strip():
@@ -697,7 +653,7 @@ def main():
             def show_activity(steps):
                 progress_slot.html(activity_html(steps, running=True))
 
-            turn = analyze(question, dataset, store, provider, model_name, api_key, show_activity, use_query_plan)
+            turn = analyze(question, dataset, store, provider, model_name, api_key, show_activity)
         st.session_state.turns.append(turn)
         st.rerun()
 
